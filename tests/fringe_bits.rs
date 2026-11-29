@@ -1,7 +1,9 @@
 //! Bit identity of fringe handling (#27, checks #26's claim). Needs `--features bench-internals`.
 //!
 //! For every driver the tree offers (always the packed driver; the streamed driver when present):
-//!  1. each output equals the ordered scalar `mul_add` chain, bit for bit;
+//!  1. each output equals scalar `mul_add` over the driver's own 512-depth groups, bit for bit.
+//!     The groups round separately: a `k` above 512 (and the depth-one tail) is scaled and added
+//!     to C rather than folded into one chain, so the reference follows the same grouping;
 //!  2. the product of an `m`-row A equals the first `m` rows of the product of the same A padded
 //!     with extra rows to a multiple of eight, so fringe rows round exactly as full-tile rows.
 #![cfg(feature = "bench-internals")]
@@ -19,15 +21,17 @@ fn reference(m: usize, n: usize, kk: usize, a: &[f64], lda: usize, b: &[f64]) ->
 	let mut c = vec![0.0; m * n];
 	for j in 0..n {
 		for i in 0..m {
-			let main = kk.min(512);
-			let mut dot = 0.0f64;
-			for p in 0..main {
-				dot = a[i + p * lda].mul_add(b[p + j * kk], dot);
+			let mut acc = 0.0f64;
+			for start in (0..kk).step_by(512) {
+				let dot = (start..kk.min(start + 512))
+					.fold(0.0f64, |sum, p| a[i + p * lda].mul_add(b[p + j * kk], sum));
+				if start == 0 {
+					acc = dot;
+				} else {
+					acc += dot;
+				}
 			}
-			if kk == 513 {
-				dot = a[i + 512 * lda].mul_add(b[512 + j * kk], 0.0) + dot;
-			}
-			c[i + j * m] = dot;
+			c[i + j * m] = acc;
 		}
 	}
 	c
@@ -46,8 +50,10 @@ fn fringe_rows_round_like_full_tiles() {
 		drivers.push(("stream", d));
 	}
 	let mut seed = 0xC0FFEEu64;
-	let (mut checked, mut refused) = (0usize, 0usize);
 	for (name, d) in &drivers {
+		// Per driver: a driver that refuses every fringe row must not hide behind another
+		// driver's checked full tiles.
+		let (mut checked, mut fringe_checked, mut refused) = (0usize, 0usize, 0usize);
 		for &kk in &[8usize, 9, 64, 139, 257, 512, 513] {
 			for &n in &[1usize, 5, 6, 7, 13, 24, 25] {
 				for m in 8usize..=41 {
@@ -64,6 +70,9 @@ fn fringe_rows_round_like_full_tiles() {
 						continue;
 					}
 					checked += 1;
+					if m % 8 != 0 {
+						fringe_checked += 1;
+					}
 					let want = reference(m, n, kk, &a, mp, &b);
 					for j in 0..n {
 						for i in 0..m {
@@ -75,7 +84,9 @@ fn fringe_rows_round_like_full_tiles() {
 				}
 			}
 		}
-		eprintln!("{name}: checked {checked} products, driver refused {refused}");
+		eprintln!("{name}: checked {checked} products ({fringe_checked} with a fringe), driver refused {refused}");
+		assert_eq!(refused, 0, "{name}: the driver refused a shape it is expected to run");
+		assert!(checked > 0, "{name}: no product was checked");
+		assert!(fringe_checked > 0, "{name}: no fringe row was checked");
 	}
-	assert!(checked > 0);
 }
