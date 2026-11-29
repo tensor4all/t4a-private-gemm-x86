@@ -17,8 +17,11 @@
 //!
 //! A host without AVX-512 prints `SKIP avx512` for that path; set
 //! `VECTOR_STATE_REQUIRE_AVX512=1` to make that a failure instead. A CPU without
-//! `XGETBV` with `ECX = 1` prints `SKIP xgetbv(1)` and the runtime tests return.
-//! Run with `cargo test --release --test vector_state -- --nocapture`.
+//! `XGETBV` with `ECX = 1` prints `SKIP xgetbv(1)` and the runtime tests return; set
+//! `VECTOR_STATE_REQUIRE_XGETBV=1` (the CI step does) to make that a failure, so a run that
+//! observed nothing cannot report success. `check_entry` also asserts `checked > 0`.
+//! The `syrk_lower_block` path still skips when the entry declines on a non-Haswell host.
+//! Run with `cargo test --profile ci --test vector_state -- --nocapture`.
 
 #![cfg(target_arch = "x86_64")]
 
@@ -138,8 +141,13 @@ fn run(entry: Entry, dtype: DType, sizeof: usize, instr: InstrSet) -> Vec<(Strin
 			},
 		}
 	}
-	// the caller, after the entry returned: this is the boundary a consumer sees
-	let mut out = vec![("caller after return".to_string(), xinuse() & UPPER)];
+	// the caller, after the entry returned: this is the boundary a consumer sees. Read `XINUSE`
+	// *before* building the label: the `String` allocation goes through the libc `memcpy`/`memmove`
+	// variants, whose AVX tail ends in `vzeroupper` and would clear the very state being asserted.
+	// For `Entry::Gemm` this is the only observation (`CheckFork` is built but not run), so a late
+	// read let `gemm_leaves_clean_upper_vector_state` pass on a reverted fix.
+	let caller = xinuse() & UPPER;
+	let mut out = vec![("caller after return".to_string(), caller)];
 	for (j, bits) in fork.seen.into_inner().unwrap() {
 		out.push((format!("participant {j} at end of job"), bits));
 	}
@@ -148,6 +156,9 @@ fn run(entry: Entry, dtype: DType, sizeof: usize, instr: InstrSet) -> Vec<(Strin
 
 fn check_entry(entry: Entry) {
 	if !xinuse_supported() {
+		if std::env::var_os("VECTOR_STATE_REQUIRE_XGETBV").is_some_and(|v| v == "1") {
+			panic!("VECTOR_STATE_REQUIRE_XGETBV=1 but this host has no XGETBV(1)");
+		}
 		println!("SKIP xgetbv(1): CPUID.(0DH,1):EAX[2] is clear on this host");
 		return;
 	}
@@ -168,6 +179,7 @@ fn check_entry(entry: Entry) {
 		}
 	}
 	println!("{entry:?}: {checked} (dtype, isa, thread) observations, {} dirty", dirty.len());
+	assert!(checked > 0, "{entry:?}: the vector-state guard observed nothing, so this run cannot fail");
 	assert!(
 		dirty.is_empty(),
 		"kernels returned with a dirty upper vector state:\n{}",

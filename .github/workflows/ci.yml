@@ -39,6 +39,9 @@ jobs:
         # XGETBV(1) after every public entry, each dtype, both instruction sets the runner has
         # (a skip line for the one it lacks), on the caller and on every fork participant; plus
         # the source check that every call into assembly goes through `call_kernel!`.
+        # REQUIRE_XGETBV turns a silent "nothing was checked" skip into a failure (#33).
+        env:
+          VECTOR_STATE_REQUIRE_XGETBV: "1"
         run: cargo test --profile ci --test vector_state -- --nocapture
       - name: Classical f64/f32 packed panels and padded edges
         # the packed drivers' comparisons live in the unit tests: an integration test cannot
