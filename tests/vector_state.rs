@@ -4,10 +4,12 @@
 //! done at the Rust call boundary, in the one `call_kernel!` macro in `src/lib.rs`. Two checks
 //! keep it there:
 //!
-//! * runtime: after every public entry that runs a kernel, for every dtype and every instruction
-//!   set the host has, `XGETBV(1)` (`XINUSE`) must have `YMM_Hi128` (bit 2) and `ZMM_Hi256`
-//!   (bit 6) clear, on the calling thread and on every participant of a `gemm_with` fork, read
-//!   at the end of the participant's job (where a consumer's next scalar code would run);
+//! * runtime: after every public entry that runs a kernel, across the per-shape matrix (3 shapes
+//!   × 4 dtypes × every instruction set the host has), starting from an explicitly cleared and
+//!   verified-clean upper vector state, `XGETBV(1)` (`XINUSE`) must have `YMM_Hi128` (bit 2) and
+//!   `ZMM_Hi256` (bit 6) clear, on the calling thread and on every participant of a `gemm_with`
+//!   fork, read at the end of the participant's job (where a consumer's next scalar code would
+//!   run);
 //! * source: no indirect call into assembly may appear in `src/` outside that macro.
 //!
 //! `call_microkernel`, `pack_lhs` and the millikernels are reached through `gemm*`, and every
@@ -19,7 +21,10 @@
 //! `VECTOR_STATE_REQUIRE_AVX512=1` to make that a failure instead. A CPU without
 //! `XGETBV` with `ECX = 1` prints `SKIP xgetbv(1)` and the runtime tests return; set
 //! `VECTOR_STATE_REQUIRE_XGETBV=1` (the CI step does) to make that a failure, so a run that
-//! observed nothing cannot report success. `check_entry` also asserts `checked > 0`.
+//! observed nothing cannot report success. `check_entry` also asserts `checked > 0` across the
+//! `(shape, dtype, isa, thread)` matrix; every runtime entry (including `syrk_lower_block`) clears
+//! and asserts a clean upper state before calling the kernel, and each `CheckFork` participant
+//! clears before its job, so any post-call dirt is attributable to the call.
 //! The `syrk_lower_block` path still skips when the entry declines on a non-Haswell host.
 //! Run with `cargo test --profile ci --test vector_state -- --nocapture`.
 
@@ -39,11 +44,9 @@ const ZMM_HI256: u64 = 1 << 6;
 const UPPER: u64 = YMM_HI128 | ZMM_HI256;
 
 /// `CPUID.(EAX=0DH,ECX=1):EAX[2]`: `XGETBV` with `ECX = 1` returns `XINUSE`.
+#[allow(unused_unsafe)]
 fn xinuse_supported() -> bool {
-	#[allow(unused_unsafe)]
-	unsafe {
-		__cpuid_count(0xD, 1).eax & (1 << 2) != 0
-	}
+	unsafe { __cpuid_count(0xD, 1).eax & (1 << 2) != 0 }
 }
 
 fn xinuse() -> u64 {
@@ -238,6 +241,8 @@ fn syrk_lower_block_leaves_clean_upper_vector_state() {
 	let (n, k) = (64usize, 32usize);
 	let l = vec![1.0f64; n * k];
 	let mut c = vec![0.0f64; n * n];
+	clear_upper_state();
+	assert_eq!(xinuse() & UPPER, 0, "upper vector state not clean before syrk_lower_block");
 	let ok = unsafe { syrk_lower_block(n, k, l.as_ptr(), n, c.as_mut_ptr(), n, 1.0, Accum::Replace, 0, n) };
 	if !ok {
 		println!("SKIP syrk_lower_block: host is not Haswell-class, the entry declined");
