@@ -40,13 +40,20 @@ const UPPER: u64 = YMM_HI128 | ZMM_HI256;
 
 /// `CPUID.(EAX=0DH,ECX=1):EAX[2]`: `XGETBV` with `ECX = 1` returns `XINUSE`.
 fn xinuse_supported() -> bool {
-	unsafe { __cpuid_count(0xD, 1).eax & (1 << 2) != 0 }
+	#[allow(unused_unsafe)]
+	unsafe {
+		__cpuid_count(0xD, 1).eax & (1 << 2) != 0
+	}
 }
 
 fn xinuse() -> u64 {
 	let (lo, hi): (u32, u32);
 	unsafe { std::arch::asm!("xgetbv", in("ecx") 1u32, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)) };
 	(hi as u64) << 32 | lo as u64
+}
+
+fn clear_upper_state() {
+	unsafe { std::arch::asm!("vzeroupper", options(nomem, nostack, preserves_flags)) };
 }
 
 fn instrs() -> Vec<InstrSet> {
@@ -76,8 +83,10 @@ impl Fork for CheckFork {
 	}
 	fn run(&self, f: &(dyn Fn(usize) + Sync)) {
 		let job = |j: usize| {
+			clear_upper_state();
 			f(j);
-			self.seen.lock().unwrap().push((j, xinuse() & UPPER));
+			let bits = xinuse() & UPPER;
+			self.seen.lock().unwrap().push((j, bits));
 		};
 		std::thread::scope(|s| {
 			for j in 1..self.width {
@@ -97,12 +106,17 @@ enum Entry {
 	GemmWithStack,
 }
 
-const SHAPE: (usize, usize, usize) = (256, 256, 128);
+/// Shapes covered:
+/// - `(47, 1, 8)`: matrix-vector (`n == 1`, `nrows <= 48`, tenferro-rs#3042 reproducer; selects
+///   `F64_SIMD512x8` on AVX-512)
+/// - `(32, 32, 32)`: small column-major square (`nrows <= 48`; selects `F64_SIMD512x8` on AVX-512)
+/// - `(256, 256, 128)`: multi-tile product (`nrows > 48`; selects `F64_SIMD512x4` on AVX-512)
+const SHAPES: [(usize, usize, usize); 3] = [(47, 1, 8), (32, 32, 32), (256, 256, 128)];
 const WIDTH: usize = 4;
 
 /// Runs one product through `entry`; returns the `XINUSE` upper bits per participant.
-fn run(entry: Entry, dtype: DType, sizeof: usize, instr: InstrSet) -> Vec<(String, u64)> {
-	let (m, n, k) = SHAPE;
+fn run(entry: Entry, shape: (usize, usize, usize), dtype: DType, sizeof: usize, instr: InstrSet) -> Vec<(String, u64)> {
+	let (m, n, k) = shape;
 	let a = vec![0x3Fu8; m * k * sizeof];
 	let b = vec![0x3Fu8; k * n * sizeof];
 	let mut dst = vec![0u8; m * n * sizeof];
@@ -127,18 +141,24 @@ fn run(entry: Entry, dtype: DType, sizeof: usize, instr: InstrSet) -> Vec<(Strin
 				a, 1, m as isize, false, std::ptr::null(), 0, b, 1, k as isize, false, al $(, $extra)*)
 		};
 	}
+	let mut scratch_mem = match entry {
+		Entry::GemmWithScratch => vec![0u8; MilliScratch::required(m, n)],
+		_ => Vec::new(),
+	};
+	let mut stack = match entry {
+		Entry::GemmWithStack => vec![MaybeUninit::<u8>::uninit(); gemm_stack_bytes(dtype, instr, m, n, k)],
+		_ => Vec::new(),
+	};
+	// Start from a known clean upper state before the entry so the post-call read reflects only
+	// what the entry itself left behind.
+	clear_upper_state();
+	assert_eq!(xinuse() & UPPER, 0, "upper vector state not clean before entry");
 	unsafe {
 		match entry {
 			Entry::Gemm => args!(gemm, 1),
 			Entry::GemmWith => args!(gemm_with, &fork),
-			Entry::GemmWithScratch => {
-				let mut mem = vec![0u8; MilliScratch::required(m, n)];
-				args!(gemm_with_scratch, &fork, MilliScratch::new(&mut mem))
-			},
-			Entry::GemmWithStack => {
-				let mut stack = vec![MaybeUninit::<u8>::uninit(); gemm_stack_bytes(dtype, instr, m, n, k)];
-				args!(gemm_with_stack, &mut stack)
-			},
+			Entry::GemmWithScratch => args!(gemm_with_scratch, &fork, MilliScratch::new(&mut scratch_mem)),
+			Entry::GemmWithStack => args!(gemm_with_stack, &mut stack),
 		}
 	}
 	// the caller, after the entry returned: this is the boundary a consumer sees. Read `XINUSE`
@@ -165,20 +185,22 @@ fn check_entry(entry: Entry) {
 	let mut dirty = Vec::new();
 	let mut checked = 0;
 	for instr in instrs() {
-		for (dtype, sizeof) in DTYPES {
-			for (who, bits) in run(entry, dtype, sizeof, instr) {
-				checked += 1;
-				if bits != 0 {
-					dirty.push(format!(
-						"{entry:?} {dtype:?} {instr:?} {who}: XINUSE upper bits {bits:#x} (bit2 YMM_Hi128={}, bit6 ZMM_Hi256={})",
-						bits & YMM_HI128 != 0,
-						bits & ZMM_HI256 != 0
-					));
+		for shape in SHAPES {
+			for (dtype, sizeof) in DTYPES {
+				for (who, bits) in run(entry, shape, dtype, sizeof, instr) {
+					checked += 1;
+					if bits != 0 {
+						dirty.push(format!(
+							"{entry:?} {shape:?} {dtype:?} {instr:?} {who}: XINUSE upper bits {bits:#x} (bit2 YMM_Hi128={}, bit6 ZMM_Hi256={})",
+							bits & YMM_HI128 != 0,
+							bits & ZMM_HI256 != 0
+						));
+					}
 				}
 			}
 		}
 	}
-	println!("{entry:?}: {checked} (dtype, isa, thread) observations, {} dirty", dirty.len());
+	println!("{entry:?}: {checked} (shape, dtype, isa, thread) observations, {} dirty", dirty.len());
 	assert!(checked > 0, "{entry:?}: the vector-state guard observed nothing, so this run cannot fail");
 	assert!(
 		dirty.is_empty(),
@@ -246,15 +268,21 @@ fn xgetbv_reader_sees_dirty_upper_state() {
 	}
 }
 
+fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+	for e in std::fs::read_dir(dir).unwrap() {
+		let p = e.unwrap().path();
+		if p.is_dir() {
+			collect_rs_files(&p, out);
+		} else if p.extension().is_some_and(|x| x == "rs") {
+			out.push(p);
+		}
+	}
+}
+
 #[test]
 fn every_call_into_assembly_goes_through_call_kernel() {
 	let mut files = Vec::new();
-	for e in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
-		let p = e.unwrap().path();
-		if p.extension().is_some_and(|x| x == "rs") {
-			files.push(p);
-		}
-	}
+	collect_rs_files(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), &mut files);
 	assert!(!files.is_empty());
 	let mut bad = Vec::new();
 	let mut macro_seen = false;
