@@ -4,10 +4,12 @@
 //! done at the Rust call boundary, in the one `call_kernel!` macro in `src/lib.rs`. Two checks
 //! keep it there:
 //!
-//! * runtime: after every public entry that runs a kernel, for every dtype and every instruction
-//!   set the host has, `XGETBV(1)` (`XINUSE`) must have `YMM_Hi128` (bit 2) and `ZMM_Hi256`
-//!   (bit 6) clear, on the calling thread and on every participant of a `gemm_with` fork, read
-//!   at the end of the participant's job (where a consumer's next scalar code would run);
+//! * runtime: after every public entry that runs a kernel, across the per-shape matrix (3 shapes
+//!   × 4 dtypes × every instruction set the host has), starting from an explicitly cleared and
+//!   verified-clean upper vector state, `XGETBV(1)` (`XINUSE`) must have `YMM_Hi128` (bit 2) and
+//!   `ZMM_Hi256` (bit 6) clear, on the calling thread and on every participant of a `gemm_with`
+//!   fork, read at the end of the participant's job (where a consumer's next scalar code would
+//!   run);
 //! * source: no indirect call into assembly may appear in `src/` outside that macro.
 //!
 //! `call_microkernel`, `pack_lhs` and the millikernels are reached through `gemm*`, and every
@@ -19,7 +21,10 @@
 //! `VECTOR_STATE_REQUIRE_AVX512=1` to make that a failure instead. A CPU without
 //! `XGETBV` with `ECX = 1` prints `SKIP xgetbv(1)` and the runtime tests return; set
 //! `VECTOR_STATE_REQUIRE_XGETBV=1` (the CI step does) to make that a failure, so a run that
-//! observed nothing cannot report success. `check_entry` also asserts `checked > 0`.
+//! observed nothing cannot report success. `check_entry` also asserts `checked > 0` across the
+//! `(shape, dtype, isa, thread)` matrix; every runtime entry (including `syrk_lower_block`) clears
+//! and asserts a clean upper state before calling the kernel, and each `CheckFork` participant
+//! clears before its job, so any post-call dirt is attributable to the call.
 //! The `syrk_lower_block` path still skips when the entry declines on a non-Haswell host.
 //! Run with `cargo test --profile ci --test vector_state -- --nocapture`.
 
@@ -39,6 +44,7 @@ const ZMM_HI256: u64 = 1 << 6;
 const UPPER: u64 = YMM_HI128 | ZMM_HI256;
 
 /// `CPUID.(EAX=0DH,ECX=1):EAX[2]`: `XGETBV` with `ECX = 1` returns `XINUSE`.
+#[allow(unused_unsafe)]
 fn xinuse_supported() -> bool {
 	unsafe { __cpuid_count(0xD, 1).eax & (1 << 2) != 0 }
 }
@@ -47,6 +53,10 @@ fn xinuse() -> u64 {
 	let (lo, hi): (u32, u32);
 	unsafe { std::arch::asm!("xgetbv", in("ecx") 1u32, out("eax") lo, out("edx") hi, options(nomem, nostack, preserves_flags)) };
 	(hi as u64) << 32 | lo as u64
+}
+
+fn clear_upper_state() {
+	unsafe { std::arch::asm!("vzeroupper", options(nomem, nostack, preserves_flags)) };
 }
 
 fn instrs() -> Vec<InstrSet> {
@@ -76,8 +86,10 @@ impl Fork for CheckFork {
 	}
 	fn run(&self, f: &(dyn Fn(usize) + Sync)) {
 		let job = |j: usize| {
+			clear_upper_state();
 			f(j);
-			self.seen.lock().unwrap().push((j, xinuse() & UPPER));
+			let bits = xinuse() & UPPER;
+			self.seen.lock().unwrap().push((j, bits));
 		};
 		std::thread::scope(|s| {
 			for j in 1..self.width {
@@ -97,12 +109,17 @@ enum Entry {
 	GemmWithStack,
 }
 
-const SHAPE: (usize, usize, usize) = (256, 256, 128);
+/// Shapes covered:
+/// - `(47, 1, 8)`: matrix-vector (`n == 1`, `nrows <= 48`, tenferro-rs#3042 reproducer; selects
+///   `F64_SIMD512x8` on AVX-512)
+/// - `(32, 32, 32)`: small column-major square (`nrows <= 48`; selects `F64_SIMD512x8` on AVX-512)
+/// - `(256, 256, 128)`: multi-tile product (`nrows > 48`; selects `F64_SIMD512x4` on AVX-512)
+const SHAPES: [(usize, usize, usize); 3] = [(47, 1, 8), (32, 32, 32), (256, 256, 128)];
 const WIDTH: usize = 4;
 
 /// Runs one product through `entry`; returns the `XINUSE` upper bits per participant.
-fn run(entry: Entry, dtype: DType, sizeof: usize, instr: InstrSet) -> Vec<(String, u64)> {
-	let (m, n, k) = SHAPE;
+fn run(entry: Entry, shape: (usize, usize, usize), dtype: DType, sizeof: usize, instr: InstrSet) -> Vec<(String, u64)> {
+	let (m, n, k) = shape;
 	let a = vec![0x3Fu8; m * k * sizeof];
 	let b = vec![0x3Fu8; k * n * sizeof];
 	let mut dst = vec![0u8; m * n * sizeof];
@@ -127,18 +144,24 @@ fn run(entry: Entry, dtype: DType, sizeof: usize, instr: InstrSet) -> Vec<(Strin
 				a, 1, m as isize, false, std::ptr::null(), 0, b, 1, k as isize, false, al $(, $extra)*)
 		};
 	}
+	let mut scratch_mem = match entry {
+		Entry::GemmWithScratch => vec![0u8; MilliScratch::required(m, n)],
+		_ => Vec::new(),
+	};
+	let mut stack = match entry {
+		Entry::GemmWithStack => vec![MaybeUninit::<u8>::uninit(); gemm_stack_bytes(dtype, instr, m, n, k)],
+		_ => Vec::new(),
+	};
+	// Start from a known clean upper state before the entry so the post-call read reflects only
+	// what the entry itself left behind.
+	clear_upper_state();
+	assert_eq!(xinuse() & UPPER, 0, "upper vector state not clean before entry");
 	unsafe {
 		match entry {
 			Entry::Gemm => args!(gemm, 1),
 			Entry::GemmWith => args!(gemm_with, &fork),
-			Entry::GemmWithScratch => {
-				let mut mem = vec![0u8; MilliScratch::required(m, n)];
-				args!(gemm_with_scratch, &fork, MilliScratch::new(&mut mem))
-			},
-			Entry::GemmWithStack => {
-				let mut stack = vec![MaybeUninit::<u8>::uninit(); gemm_stack_bytes(dtype, instr, m, n, k)];
-				args!(gemm_with_stack, &mut stack)
-			},
+			Entry::GemmWithScratch => args!(gemm_with_scratch, &fork, MilliScratch::new(&mut scratch_mem)),
+			Entry::GemmWithStack => args!(gemm_with_stack, &mut stack),
 		}
 	}
 	// the caller, after the entry returned: this is the boundary a consumer sees. Read `XINUSE`
@@ -165,20 +188,22 @@ fn check_entry(entry: Entry) {
 	let mut dirty = Vec::new();
 	let mut checked = 0;
 	for instr in instrs() {
-		for (dtype, sizeof) in DTYPES {
-			for (who, bits) in run(entry, dtype, sizeof, instr) {
-				checked += 1;
-				if bits != 0 {
-					dirty.push(format!(
-						"{entry:?} {dtype:?} {instr:?} {who}: XINUSE upper bits {bits:#x} (bit2 YMM_Hi128={}, bit6 ZMM_Hi256={})",
-						bits & YMM_HI128 != 0,
-						bits & ZMM_HI256 != 0
-					));
+		for shape in SHAPES {
+			for (dtype, sizeof) in DTYPES {
+				for (who, bits) in run(entry, shape, dtype, sizeof, instr) {
+					checked += 1;
+					if bits != 0 {
+						dirty.push(format!(
+							"{entry:?} {shape:?} {dtype:?} {instr:?} {who}: XINUSE upper bits {bits:#x} (bit2 YMM_Hi128={}, bit6 ZMM_Hi256={})",
+							bits & YMM_HI128 != 0,
+							bits & ZMM_HI256 != 0
+						));
+					}
 				}
 			}
 		}
 	}
-	println!("{entry:?}: {checked} (dtype, isa, thread) observations, {} dirty", dirty.len());
+	println!("{entry:?}: {checked} (shape, dtype, isa, thread) observations, {} dirty", dirty.len());
 	assert!(checked > 0, "{entry:?}: the vector-state guard observed nothing, so this run cannot fail");
 	assert!(
 		dirty.is_empty(),
@@ -216,6 +241,8 @@ fn syrk_lower_block_leaves_clean_upper_vector_state() {
 	let (n, k) = (64usize, 32usize);
 	let l = vec![1.0f64; n * k];
 	let mut c = vec![0.0f64; n * n];
+	clear_upper_state();
+	assert_eq!(xinuse() & UPPER, 0, "upper vector state not clean before syrk_lower_block");
 	let ok = unsafe { syrk_lower_block(n, k, l.as_ptr(), n, c.as_mut_ptr(), n, 1.0, Accum::Replace, 0, n) };
 	if !ok {
 		println!("SKIP syrk_lower_block: host is not Haswell-class, the entry declined");
@@ -246,15 +273,21 @@ fn xgetbv_reader_sees_dirty_upper_state() {
 	}
 }
 
+fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+	for e in std::fs::read_dir(dir).unwrap() {
+		let p = e.unwrap().path();
+		if p.is_dir() {
+			collect_rs_files(&p, out);
+		} else if p.extension().is_some_and(|x| x == "rs") {
+			out.push(p);
+		}
+	}
+}
+
 #[test]
 fn every_call_into_assembly_goes_through_call_kernel() {
 	let mut files = Vec::new();
-	for e in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src")).unwrap() {
-		let p = e.unwrap().path();
-		if p.extension().is_some_and(|x| x == "rs") {
-			files.push(p);
-		}
-	}
+	collect_rs_files(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/src")), &mut files);
 	assert!(!files.is_empty());
 	let mut bad = Vec::new();
 	let mut macro_seen = false;
