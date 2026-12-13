@@ -415,8 +415,6 @@ pub unsafe fn millikernel_colmajor(
 	let triu = milli.micro.flags & FLAGS_UPPER != 0;
 	let rectangular = !tril && !triu;
 
-	let mut j = 0;
-
 	loop {
 		let cs = milli.micro.rhs_cs;
 		unsafe {
@@ -505,7 +503,6 @@ pub unsafe fn millikernel_colmajor(
 			lhs = null();
 		}
 
-		j += 1;
 		if ncols == 0 {
 			break;
 		}

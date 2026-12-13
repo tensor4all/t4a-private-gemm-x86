@@ -561,7 +561,8 @@ fn two_domains_page_touch_isolation_and_read_poison() {
 	}
 
 	let test_cases = [
-		// Standard square product (LHS packed in Stage 2; read-poison enabled)
+		// (label, shape, poison_domain0_after_stage2, require_both_domains_write)
+		// Standard square product (n > 3 * nr * width => LHS always packed in Stage 2; read-poison enabled)
 		(
 			"square-256x256x128",
 			Case {
@@ -575,6 +576,7 @@ fn two_domains_page_touch_isolation_and_read_poison() {
 				conj_lhs: false,
 				conj_rhs: false,
 			},
+			true,
 			true,
 		),
 		// Wide product (Stage 1 skipped; lazy Stage 2 packing; read-poison enabled)
@@ -592,6 +594,7 @@ fn two_domains_page_touch_isolation_and_read_poison() {
 				conj_rhs: false,
 			},
 			true,
+			true,
 		),
 		// Multi-k product (depth > DEPTH_BLOCK = 512; two k-blocks; read-poison enabled)
 		(
@@ -608,8 +611,12 @@ fn two_domains_page_touch_isolation_and_read_poison() {
 				conj_rhs: false,
 			},
 			true,
+			true,
 		),
-		// Tall product (m >= l3_r so Stage 1 cooperative RHS pre-pack AND Stage 2 LHS pack both run)
+		// Tall product with unit-stride LHS: on hosts with L3 <= ~97.7 MiB, `m >= l3_r` triggers
+		// `tall` so Stage 1 cooperative RHS pre-pack and Stage 2 LHS pack both run; on larger-L3
+		// hosts (`m < l3_r`), `n = 32 <= 3 * nr * width` and unit-stride `lhs` legitimately skip
+		// packing for both domains while still checking strict slab isolation.
 		(
 			"tall-200000x32x16",
 			Case {
@@ -624,11 +631,30 @@ fn two_domains_page_touch_isolation_and_read_poison() {
 				conj_rhs: false,
 			},
 			false,
+			false,
+		),
+		// Tall product with non-unit LHS row stride: `lhs_rs != sizeof` forces LHS packing in both
+		// domains on every host regardless of L3 size (plus Stage 1 RHS pre-pack when `m >= l3_r`).
+		(
+			"tall-strided-200000x32x16",
+			Case {
+				m: 200_000,
+				n: 32,
+				k: 16,
+				dst_row_major: false,
+				lhs_row_major: true,
+				kind: DstKind::Full,
+				beta: Accum::Replace,
+				conj_lhs: false,
+				conj_rhs: false,
+			},
+			false,
+			true,
 		),
 	];
 
 	for instr in instrs() {
-		for (label, c, poison) in test_cases {
+		for (label, c, poison, require_both_write) in test_cases {
 			let dtype = DType::F64;
 			let slab_bytes = gemm_packing_bytes(dtype, instr, c.m, c.n, c.k);
 			let scratch_bytes = MilliScratch::required_for_domains(c.m, c.n, 2);
@@ -730,8 +756,19 @@ fn two_domains_page_touch_isolation_and_read_poison() {
 					},
 				}
 			}
-			assert!(dom0_pages > 0, "{label} {instr:?}: domain 0 never wrote its own slab");
-			assert!(dom1_pages > 0, "{label} {instr:?}: domain 1 never wrote its own slab");
+			if require_both_write {
+				assert!(dom0_pages > 0, "{label} {instr:?}: domain 0 never wrote its own slab");
+				assert!(dom1_pages > 0, "{label} {instr:?}: domain 1 never wrote its own slab");
+			} else {
+				// On hosts where this shape legitimately skips packing (e.g. `m < l3_r`,
+				// `n <= 3 * nr * width`, unit-stride `lhs`), neither domain writes its slab;
+				// whenever packing does run, both domains must participate.
+				assert_eq!(
+					dom0_pages > 0,
+					dom1_pages > 0,
+					"{label} {instr:?}: asymmetric domain slab writes (dom0={dom0_pages}, dom1={dom1_pages})"
+				);
+			}
 
 			slab0.check_canaries(&format!("{label} slab0"));
 			slab1.check_canaries(&format!("{label} slab1"));
