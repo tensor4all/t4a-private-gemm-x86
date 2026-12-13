@@ -836,6 +836,32 @@ struct Milli {
 	nr: usize,
 	sizeof: usize,
 }
+const MAX_STACK_DOMAINS: usize = 64;
+const CACHE_LINE_BYTES: usize = 64;
+
+#[repr(C, align(64))]
+struct CachePaddedAtomicUsize(AtomicUsize);
+
+const _: () = {
+	assert!(size_of::<CachePaddedAtomicUsize>() == CACHE_LINE_BYTES);
+	assert!(align_of::<CachePaddedAtomicUsize>() == CACHE_LINE_BYTES);
+};
+
+#[derive(Copy, Clone)]
+struct DomainSlab {
+	start: usize,
+	end: usize,
+	packed_lhs: *mut (),
+	packed_rhs: *mut (),
+}
+
+// SAFETY: Each `DomainSlab` holds raw pointers derived from a distinct caller-owned
+// `&mut [MaybeUninit<u8>]` slice. Inside `Fork::run`, only participants in `start..end`
+// access their domain's pointers, coordinated by that domain's `pack_lhs_job` / `pack_rhs_job`
+// flags and the fork-join barrier.
+unsafe impl Send for DomainSlab {}
+unsafe impl Sync for DomainSlab {}
+
 #[cfg(feature = "rayon")]
 struct MilliPar<'a> {
 	mr: usize,
@@ -843,10 +869,21 @@ struct MilliPar<'a> {
 	hyper: usize,
 	sizeof: usize,
 
-	/// Borrowed from the caller's [`MilliScratch`] when there is one, else from the
-	/// allocating fallback in `kernel_with`.
-	pack_lhs_job: &'a mut [AtomicU8],
-	pack_rhs_job: &'a mut [AtomicU8],
+	/// Packed job tables for all domains, borrowed from [`MilliScratch`] when large enough,
+	/// else from the allocating fallback in `kernel_with`. Domain `d` owns
+	/// `[d * table_stride .. d * table_stride + max_i]` for LHS and
+	/// `[d * table_stride + max_i .. d * table_stride + max_i + max_j]` for RHS.
+	pack_tables: &'a mut [AtomicU8],
+	max_i: usize,
+	max_j: usize,
+	table_stride: usize,
+	/// Optional per-domain atomic counters when `num_domains > MAX_STACK_DOMAINS`.
+	extra_gtids: Option<&'a mut [CachePaddedAtomicUsize]>,
+	/// `None`: single implicit domain `0..n_threads` using the `packed_lhs` / `packed_rhs`
+	/// pointers passed to `call`. `Some`: caller-partitioned L3 domains with disjoint slabs.
+	domains: Option<&'a [DomainSlab]>,
+	pack_lhs: bool,
+	pack_rhs: bool,
 	n_threads: usize,
 	/// `None`: fork on spindle's global pool; `Some`: fork on the caller's executor.
 	fork: Option<&'a dyn Fork>,
@@ -861,6 +898,57 @@ impl MilliPar<'_> {
 			None => spindle::for_each_raw(self.n_threads, f),
 		}
 	}
+
+	fn num_domains(&self) -> usize {
+		self.domains.map_or(1, |d| d.len())
+	}
+}
+
+#[cfg(feature = "rayon")]
+#[inline]
+fn domain_of(domains: Option<&[DomainSlab]>, participant: usize) -> usize {
+	match domains {
+		None => 0,
+		Some(domains) if domains.len() == 1 => 0,
+		Some(domains) => domains
+			.binary_search_by(|d| {
+				if participant < d.start {
+					core::cmp::Ordering::Greater
+				} else if participant >= d.end {
+					core::cmp::Ordering::Less
+				} else {
+					core::cmp::Ordering::Equal
+				}
+			})
+			.expect("gemm_with_packing: participant index out of fork width"),
+	}
+}
+
+#[cfg(feature = "rayon")]
+#[inline]
+fn domain_info(
+	domains: Option<&[DomainSlab]>,
+	n_threads: usize,
+	dom_idx: usize,
+	fallback_lhs: *mut (),
+	fallback_rhs: *mut (),
+) -> (usize, usize, *mut (), *mut ()) {
+	match domains {
+		None => (0, n_threads, fallback_lhs, fallback_rhs),
+		Some(domains) => {
+			let d = domains[dom_idx];
+			(d.start, d.end, d.packed_lhs, d.packed_rhs)
+		},
+	}
+}
+
+#[cfg(feature = "rayon")]
+#[inline]
+fn domain_tables(pack_tables: &[AtomicU8], table_stride: usize, max_i: usize, max_j: usize, dom_idx: usize) -> (&[AtomicU8], &[AtomicU8]) {
+	let base = dom_idx * table_stride;
+	let lhs = &pack_tables[base..base + max_i];
+	let rhs = &pack_tables[base + max_i..base + max_i + max_j];
+	(lhs, rhs)
 }
 
 unsafe impl Millikernel for Milli {
@@ -937,8 +1025,9 @@ unsafe impl Millikernel for MilliPar<'_> {
 		let packed_rhs = ForceSync(packed_rhs);
 		let milli = ForceSync(milli);
 
-		self.pack_lhs_job.fill_with(|| AtomicU8::new(0));
-		self.pack_rhs_job.fill_with(|| AtomicU8::new(0));
+		for slot in self.pack_tables.iter_mut() {
+			*slot.get_mut() = 0;
+		}
 
 		let f = Ord::min(8, milli.0.micro.depth.div_ceil(64));
 		let l3 = CACHE_INFO[2].cache_bytes / f;
@@ -954,90 +1043,152 @@ unsafe impl Millikernel for MilliPar<'_> {
 			mf = 2;
 		}
 		let par_rows = nrows.div_ceil(mf * self.mr);
-		let nf = Ord::clamp(ncols.div_ceil(self.nr).div_ceil(8 * self.n_threads) * par_rows, 1, 1024 / f);
+		let _nf = Ord::clamp(ncols.div_ceil(self.nr).div_ceil(8 * self.n_threads) * par_rows, 1, 1024 / f);
 		let nf = 32 / self.nr;
 
-		let n = nrows.div_ceil(mf * self.mr) * ncols.div_ceil(nf * self.nr);
+		let n_threads0 = nrows.div_ceil(mf * self.mr);
+		let n_threads1 = ncols.div_ceil(nf * self.nr);
+		let n = n_threads0 * n_threads1;
 
 		let mr = self.mr;
 		let nr = self.nr;
+		let hyper = self.hyper;
+		let sizeof = self.sizeof;
+		let n_threads = self.n_threads;
+		let domains = self.domains;
+		let pack_lhs_flag = self.pack_lhs;
+		let pack_rhs_flag = self.pack_rhs;
+		let max_i = self.max_i;
+		let max_j = self.max_j;
+		let table_stride = self.table_stride;
+		let num_domains = self.num_domains();
 
-		if !rhs.0.is_null() && rhs.0 != packed_rhs.0 {
+		let fork = self.fork;
+		let run_fork = |f: &(dyn Fn(usize) + Sync)| match fork {
+			Some(fork) => fork.run(f),
+			None => spindle::for_each_raw(n_threads, f),
+		};
+
+		let job_bounds = |start_p: usize, end_p: usize| -> (usize, usize) {
+			let start = ((n as u128 * start_p as u128) / n_threads as u128) as usize;
+			let end = ((n as u128 * end_p as u128) / n_threads as u128) as usize;
+			(start, end)
+		};
+
+		if !rhs.0.is_null() && pack_rhs_flag {
 			let depth = { milli }.0.micro.depth;
 
-			let div = depth / self.n_threads;
-			let rem = depth % self.n_threads;
-
 			if !wide {
-				self.run(&|j| {
-					let mut start = j * div;
-					if j <= rem {
-						start += j;
-					} else {
-						start += rem;
+				run_fork(&|j| {
+					let dom_idx = domain_of(domains, j);
+					let (start_p, end_p, _, dom_packed_rhs) = domain_info(domains, n_threads, dom_idx, { packed_lhs }.0, { packed_rhs }.0);
+					let (job_start, job_end) = job_bounds(start_p, end_p);
+					if job_start == job_end {
+						return;
 					}
-					let end = start + div + if j < rem { 1 } else { 0 };
+					let dom_width = end_p - start_p;
+					let local_j = j - start_p;
+					let div = depth / dom_width;
+					let rem = depth % dom_width;
+					let start = local_j * div + local_j.min(rem);
+					let end = start + div + usize::from(local_j < rem);
+					if start == end {
+						return;
+					}
+					let min_c = job_start / n_threads0;
+					let max_c = (job_end - 1) / n_threads0;
+					let col_blk_start = nf * min_c;
+					let col_blk_end = (nf * (max_c + 1)).min(ncols.div_ceil(nr));
 					let milli = { milli }.0;
 
-					for i in 0..ncols.div_ceil(nr) {
+					for i in col_blk_start..col_blk_end {
 						let col = Ord::min(ncols, i * nr);
-						let ncols = Ord::min(ncols - col, nr);
+						let col_chunk = Ord::min(ncols - col, nr);
 
-						let rs = ncols;
 						let rhs = { rhs }.0.wrapping_byte_offset(milli.rhs_cs * i as isize);
-						let packed_rhs = { packed_rhs }.0.wrapping_byte_offset(milli.packed_rhs_cs * i as isize);
+						let dom_prhs = dom_packed_rhs.wrapping_byte_offset(milli.packed_rhs_cs * i as isize);
 
-						pack_rhs(
-							packed_rhs.wrapping_byte_offset((start * rs * self.sizeof) as isize),
-							rhs.wrapping_byte_offset(start as isize * milli.micro.rhs_rs),
-							end - start,
-							ncols,
-							milli.micro.rhs_rs,
-							milli.micro.rhs_cs,
-							self.sizeof,
-						);
+						// SAFETY: Participants within a domain write disjoint depth ranges `[start, end)`
+						// of `dom_prhs`, and distinct domains own disjoint packing slabs.
+						unsafe {
+							pack_rhs(
+								dom_prhs.wrapping_byte_offset((start * col_chunk * sizeof) as isize),
+								rhs.wrapping_byte_offset(start as isize * milli.micro.rhs_rs),
+								end - start,
+								col_chunk,
+								milli.micro.rhs_rs,
+								milli.micro.rhs_cs,
+								sizeof,
+							);
+						}
 					}
 				});
 				rhs.0 = null();
 			}
 		}
 
-		let gtid = AtomicUsize::new(0);
+		let mut stack_gtids: [CachePaddedAtomicUsize; MAX_STACK_DOMAINS] =
+			core::array::from_fn(|_| CachePaddedAtomicUsize(AtomicUsize::new(0)));
+		let gtids: &mut [CachePaddedAtomicUsize] = if num_domains <= MAX_STACK_DOMAINS {
+			&mut stack_gtids[..num_domains]
+		} else {
+			self.extra_gtids.as_deref_mut().expect("extra_gtids required when domains > MAX_STACK_DOMAINS")
+		};
+		for (dom_idx, counter) in gtids.iter_mut().enumerate() {
+			let (start_p, end_p, _, _) = domain_info(domains, n_threads, dom_idx, { packed_lhs }.0, { packed_rhs }.0);
+			let (job_start, _) = job_bounds(start_p, end_p);
+			*counter.0.get_mut() = job_start;
+		}
+		let gtids: &[CachePaddedAtomicUsize] = &*gtids;
+		let pack_tables: &[AtomicU8] = &*self.pack_tables;
 
-		self.run(&|_| unsafe {
+		run_fork(&|j| {
+			let dom_idx = domain_of(domains, j);
+			let (_, end_p, dom_packed_lhs, dom_packed_rhs) = domain_info(domains, n_threads, dom_idx, { packed_lhs }.0, { packed_rhs }.0);
+			let (_, job_end) = job_bounds(0, end_p);
+			let (pack_lhs_job, pack_rhs_job) = domain_tables(pack_tables, table_stride, max_i, max_j, dom_idx);
+			let gtid = &gtids[dom_idx].0;
+			let plhs = if pack_lhs_flag { dom_packed_lhs } else { { lhs }.0 as *mut () };
+			let prhs = if pack_rhs_flag { dom_packed_rhs } else { { rhs }.0 as *mut () };
+
 			loop {
 				let tid = gtid.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-				if tid >= n {
+				if tid >= job_end {
 					return;
 				}
 				let milli = { milli }.0;
 
-				millikernel_par(
-					tid,
-					n,
-					// unread by `millikernel_par`; kept for its (unchanged) signature
-					&[],
-					&self.pack_lhs_job,
-					&self.pack_rhs_job,
-					&AtomicUsize::new(0),
-					self.hyper,
-					self.mr,
-					self.nr,
-					self.sizeof,
-					mf,
-					nf,
-					microkernel,
-					pack,
-					{ lhs }.0,
-					{ packed_lhs }.0,
-					{ rhs }.0,
-					{ packed_rhs }.0,
-					nrows,
-					ncols,
-					milli,
-					pos,
-					tall,
-				);
+				// SAFETY: Every `tid` in `0..n` is claimed at most once across all domains and maps
+				// to a disjoint destination tile; packing into `plhs` / `prhs` is coordinated within
+				// this domain by `pack_lhs_job` / `pack_rhs_job`, and distinct domains own disjoint slabs.
+				unsafe {
+					millikernel_par(
+						tid,
+						n,
+						// unread by `millikernel_par`; kept for its (unchanged) signature
+						&[],
+						pack_lhs_job,
+						pack_rhs_job,
+						&AtomicUsize::new(0),
+						hyper,
+						mr,
+						nr,
+						sizeof,
+						mf,
+						nf,
+						microkernel,
+						pack,
+						{ lhs }.0,
+						plhs,
+						{ rhs }.0,
+						prhs,
+						nrows,
+						ncols,
+						milli,
+						pos,
+						tall,
+					);
+				}
 			}
 		});
 	}
@@ -1315,33 +1466,81 @@ pub trait Fork {
 }
 
 /// Job tables of the parallel stages, borrowed from caller memory, for
-/// [`gemm_with_scratch`].
+/// [`gemm_with_scratch`] and [`gemm_with_packing`].
 ///
 /// The kernel resets every entry at the start of each call, so the same bytes can be reused
 /// for any shape (the tables are only as long as the current product needs). Supply them from
 /// a workspace that is already paid for instead of letting each call allocate them.
 pub struct MilliScratch<'a> {
-	tables: &'a mut [AtomicU8],
+	tables: &'a mut [core::mem::MaybeUninit<u8>],
 }
 
 impl<'a> MilliScratch<'a> {
-	/// Bytes [`new`](MilliScratch::new) needs for a product of at most `nrows x ncols`: one
-	/// byte per row block and one per column block, i.e. `nrows + ncols` in the worst case
-	/// (`mr = nr = 1`).
+	/// Bytes [`new`](MilliScratch::new) or [`from_uninit`](MilliScratch::from_uninit) needs for
+	/// a single-domain product of at most `nrows x ncols`: one byte per row block and one per
+	/// column block, i.e. `nrows + ncols` in the worst case (`mr = nr = 1`).
 	pub const fn required(nrows: usize, ncols: usize) -> usize {
 		nrows.saturating_add(ncols)
+	}
+
+	/// Bytes [`new`](MilliScratch::new) or [`from_uninit`](MilliScratch::from_uninit) needs for
+	/// a product of at most `nrows x ncols` partitioned across `domains` L3 domains in
+	/// [`gemm_with_packing`].
+	///
+	/// For `domains <= 1`, this equals [`required`](MilliScratch::required). For `domains > 1`,
+	/// each domain's job tables are separated onto distinct 64-byte cache lines so domains do not
+	/// false-share claim flags, and when `domains > 64` space for per-domain atomic job counters
+	/// is included as well.
+	pub const fn required_for_domains(nrows: usize, ncols: usize, domains: usize) -> usize {
+		let per_domain = Self::required(nrows, ncols);
+		if domains <= 1 {
+			return per_domain;
+		}
+		let stride = per_domain.div_ceil(CACHE_LINE_BYTES).saturating_mul(CACHE_LINE_BYTES);
+		let tables = (CACHE_LINE_BYTES - 1).saturating_add(domains.saturating_mul(stride));
+		if domains > MAX_STACK_DOMAINS {
+			tables.saturating_add(domains.saturating_mul(CACHE_LINE_BYTES))
+		} else {
+			tables
+		}
 	}
 
 	/// Borrow `mem` as the job tables. A shorter buffer is not an error: a call whose product
 	/// needs more than `mem.len()` bytes falls back to allocating them.
 	pub fn new(mem: &'a mut [u8]) -> MilliScratch<'a> {
-		// SAFETY: `AtomicU8` has the same size and bit validity as `u8` (its documented
-		// representation), so a `&mut [u8]` is a valid `&mut [AtomicU8]`, and every entry is
-		// reset before it is read.
+		// SAFETY: `MaybeUninit<u8>` has the same layout as `u8`, and the kernel only writes
+		// initialised bytes into `tables`, so `mem` remains fully initialised on drop.
 		MilliScratch {
-			tables: unsafe { &mut *(mem as *mut [u8] as *mut [AtomicU8]) },
+			tables: unsafe { core::slice::from_raw_parts_mut(mem.as_mut_ptr().cast(), mem.len()) },
 		}
 	}
+
+	/// Borrow uninitialised `mem` as the job tables without requiring the caller to zero-fill it.
+	///
+	/// The kernel initialises only the prefix each call actually uses. A shorter buffer falls
+	/// back to allocating the job tables, as with [`new`](MilliScratch::new).
+	pub fn from_uninit(mem: &'a mut [core::mem::MaybeUninit<u8>]) -> MilliScratch<'a> {
+		MilliScratch { tables: mem }
+	}
+}
+
+/// One L3 cache domain's participant range and caller-owned packing storage, for
+/// [`gemm_with_packing`].
+///
+/// The slice of `PackDomain`s passed to [`gemm_with_packing`] must contiguously partition
+/// `0..fork.width().max(1)` in ascending order: each range must be non-empty, the first must
+/// start at `0`, each subsequent range must start where the previous one ended, and the last
+/// must end at `fork.width().max(1)`.
+///
+/// Each domain's `storage` must hold at least
+/// [`gemm_packing_bytes`]`(dtype, instr, nrows, ncols, depth)` bytes. The kernel neither
+/// allocates nor zero-fills `storage`; every byte a domain relies on is written by that domain's
+/// participants, and no participant reads or writes another domain's storage.
+pub struct PackDomain<'a> {
+	/// Contiguous, non-empty range of [`Fork`] participant indices belonging to this L3 domain.
+	pub participants: core::ops::Range<usize>,
+	/// Caller-owned uninitialised packing storage shared by `participants`.
+	pub storage: &'a mut [core::mem::MaybeUninit<u8>],
 }
 
 // The lower update's scratch: per thread, grown on the first call of a shape
@@ -1449,6 +1648,128 @@ pub unsafe fn syrk_lower_block(
 	})
 }
 
+/// Like [`gemm_with_scratch`], but the packed operand slabs are supplied by the caller in
+/// `domains` (one shared slab per L3 cache domain) instead of coming from the calling thread's
+/// `thread_local! MEM`.
+///
+/// The kernel neither allocates nor zero-fills any domain's packing storage: every byte a domain
+/// reads from its slab is first written by that domain's participants, and no participant reads
+/// or writes another domain's slab. When `scratch` holds at least
+/// [`MilliScratch::required_for_domains`]`(nrows, ncols, domains.len())` bytes (and
+/// `domains.len() <= 64`), the call performs zero heap allocations from the very first call,
+/// without touching any thread-local packing memory.
+///
+/// With a single domain (`0..fork.width().max(1)`), the blocking, packing layout, and arithmetic
+/// match [`gemm_with_scratch`] bit for bit. When `fork.width() <= 1`, the product runs inline on
+/// the calling thread using `domains[0].storage` without calling [`Fork::run`].
+///
+/// # Safety
+///
+/// The same as [`gemm_with`].
+///
+/// # Panics
+///
+/// Before writing to `dst`, if:
+/// * `domains` does not contiguously partition `0..fork.width().max(1)` into non-empty ascending
+///   ranges; or
+/// * any domain's `storage` is shorter than
+///   [`gemm_packing_bytes`]`(dtype, instr, nrows, ncols, depth)`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_with_packing(
+	dtype: DType,
+	itype: IType,
+
+	instr: InstrSet,
+	nrows: usize,
+	ncols: usize,
+	depth: usize,
+
+	dst: *mut (),
+	dst_rs: isize,
+	dst_cs: isize,
+	dst_row_idx: *const (),
+	dst_col_idx: *const (),
+	dst_kind: DstKind,
+
+	beta: Accum,
+
+	lhs: *const (),
+	lhs_rs: isize,
+	lhs_cs: isize,
+	conj_lhs: bool,
+
+	real_diag: *const (),
+	diag_stride: isize,
+
+	rhs: *const (),
+	rhs_rs: isize,
+	rhs_cs: isize,
+	conj_rhs: bool,
+
+	alpha: *const (),
+
+	fork: &dyn Fork,
+	scratch: MilliScratch<'_>,
+	domains: &mut [PackDomain<'_>],
+) {
+	let width = fork.width().max(1);
+	let required = gemm_packing_bytes(dtype, instr, nrows, ncols, depth);
+	assert!(!domains.is_empty(), "gemm_with_packing: domains must not be empty");
+	let mut expected_start = 0usize;
+	for dom in domains.iter() {
+		assert!(!dom.participants.is_empty(), "gemm_with_packing: domain participant range must not be empty");
+		assert_eq!(
+			dom.participants.start, expected_start,
+			"gemm_with_packing: domain participant ranges must contiguously partition 0..width"
+		);
+		assert!(
+			dom.storage.len() >= required,
+			"gemm_with_packing: domain storage is shorter than gemm_packing_bytes"
+		);
+		expected_start = dom.participants.end;
+	}
+	assert_eq!(
+		expected_start, width,
+		"gemm_with_packing: domain participant ranges must cover 0..width"
+	);
+
+	// SAFETY: Caller upholds the `gemm_with` safety contract, and `domains` has been validated
+	// to partition `0..width` with at least `gemm_packing_bytes` bytes per domain.
+	unsafe {
+		gemm_impl(
+			dtype,
+			itype,
+			instr,
+			nrows,
+			ncols,
+			depth,
+			dst,
+			dst_rs,
+			dst_cs,
+			dst_row_idx,
+			dst_col_idx,
+			dst_kind,
+			beta,
+			lhs,
+			lhs_rs,
+			lhs_cs,
+			conj_lhs,
+			real_diag,
+			diag_stride,
+			rhs,
+			rhs_rs,
+			rhs_cs,
+			conj_rhs,
+			alpha,
+			width,
+			Some(fork),
+			Some(scratch),
+			None,
+			Some(domains),
+		)
+	}
+}
+
 /// Like [`gemm_with`], but the parallel job tables come from `scratch` instead of being
 /// allocated per call. Size the workspace with [`MilliScratch::required`]: a call whose scratch
 /// is at least that long, and whose packing storage the kernel has already grown, allocates
@@ -1494,6 +1815,7 @@ pub unsafe fn gemm_with_scratch(
 	fork: &dyn Fork,
 	scratch: MilliScratch<'_>,
 ) {
+	// SAFETY: Caller upholds the `gemm_with` safety contract.
 	unsafe {
 		gemm_impl(
 			dtype, itype, instr, nrows, ncols, depth, dst, dst_rs, dst_cs, dst_row_idx, dst_col_idx, dst_kind, beta, lhs, lhs_rs, lhs_cs,
@@ -1501,6 +1823,7 @@ pub unsafe fn gemm_with_scratch(
 			fork.width().max(1),
 			Some(fork),
 			Some(scratch),
+			None,
 			None,
 		)
 	}
@@ -1547,12 +1870,14 @@ pub unsafe fn gemm_with(
 
 	fork: &dyn Fork,
 ) {
+	// SAFETY: Caller upholds the `gemm_with` safety contract.
 	unsafe {
 		gemm_impl(
 			dtype, itype, instr, nrows, ncols, depth, dst, dst_rs, dst_cs, dst_row_idx, dst_col_idx, dst_kind, beta, lhs, lhs_rs, lhs_cs,
 			conj_lhs, real_diag, diag_stride, rhs, rhs_rs, rhs_cs, conj_rhs, alpha,
 			fork.width().max(1),
 			Some(fork),
+			None,
 			None,
 			None,
 		)
@@ -1594,6 +1919,7 @@ pub unsafe fn gemm(
 
 	n_threads: usize,
 ) {
+	// SAFETY: Caller upholds the `gemm` safety contract.
 	unsafe {
 		gemm_impl(
 			dtype, itype, instr, nrows, ncols, depth, dst, dst_rs, dst_cs, dst_row_idx, dst_col_idx, dst_kind, beta, lhs, lhs_rs, lhs_cs,
@@ -1602,10 +1928,12 @@ pub unsafe fn gemm(
 			None,
 			None,
 			None,
+			None,
 		)
 	}
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn gemm_impl(
 	dtype: DType,
 	itype: IType,
@@ -1643,13 +1971,9 @@ unsafe fn gemm_impl(
 	fork: Option<&dyn Fork>,
 	mut scratch: Option<MilliScratch<'_>>,
 	stack: Option<&mut [core::mem::MaybeUninit<u8>]>,
+	domains: Option<&mut [PackDomain<'_>]>,
 ) {
-	let (sizeof, cplx) = match dtype {
-		DType::F32 => (4, false),
-		DType::F64 => (8, false),
-		DType::C32 => (8, true),
-		DType::C64 => (16, true),
-	};
+	let (sizeof, cplx) = dtype_layout(dtype);
 	let mut lhs_rs = lhs_rs * sizeof as isize;
 	let mut lhs_cs = lhs_cs * sizeof as isize;
 	let mut rhs_rs = rhs_rs * sizeof as isize;
@@ -1716,21 +2040,21 @@ unsafe fn gemm_impl(
 		}
 	}
 
-	let (microkernel, pack, mr, nr) = match (instr, dtype) {
-		(InstrSet::Avx256, DType::F32) => (F32_SIMD256.as_slice(), F32_SIMDpack_256.as_slice(), 24, 4),
-		(InstrSet::Avx256, DType::F64) => (F64_SIMD256.as_slice(), F64_SIMDpack_256.as_slice(), 12, 4),
-		(InstrSet::Avx256, DType::C32) => (C32_SIMD256.as_slice(), C32_SIMDpack_256.as_slice(), 12, 4),
-		(InstrSet::Avx256, DType::C64) => (C64_SIMD256.as_slice(), C64_SIMDpack_256.as_slice(), 6, 4),
-		(InstrSet::Avx512, DType::F32) => (F32_SIMD512x4.as_slice(), F32_SIMDpack_512.as_slice(), 96, 4),
+	let (microkernel, pack, mr, nr, simd_len) = match (instr, dtype) {
+		(InstrSet::Avx256, DType::F32) => (F32_SIMD256.as_slice(), F32_SIMDpack_256.as_slice(), 24, 4, 8),
+		(InstrSet::Avx256, DType::F64) => (F64_SIMD256.as_slice(), F64_SIMDpack_256.as_slice(), 12, 4, 4),
+		(InstrSet::Avx256, DType::C32) => (C32_SIMD256.as_slice(), C32_SIMDpack_256.as_slice(), 12, 4, 4),
+		(InstrSet::Avx256, DType::C64) => (C64_SIMD256.as_slice(), C64_SIMDpack_256.as_slice(), 6, 4, 2),
+		(InstrSet::Avx512, DType::F32) => (F32_SIMD512x4.as_slice(), F32_SIMDpack_512.as_slice(), 96, 4, 16),
 		(InstrSet::Avx512, DType::F64) => {
 			if nrows > 48 {
-				(F64_SIMD512x4.as_slice(), F64_SIMDpack_512.as_slice(), 48, 4)
+				(F64_SIMD512x4.as_slice(), F64_SIMDpack_512.as_slice(), 48, 4, 8)
 			} else {
-				(F64_SIMD512x8.as_slice(), F64_SIMDpack_512.as_slice(), 24, 8)
+				(F64_SIMD512x8.as_slice(), F64_SIMDpack_512.as_slice(), 24, 8, 8)
 			}
 		},
-		(InstrSet::Avx512, DType::C32) => (C32_SIMD512x4.as_slice(), C32_SIMDpack_512.as_slice(), 48, 4),
-		(InstrSet::Avx512, DType::C64) => (C64_SIMD512x4.as_slice(), C64_SIMDpack_512.as_slice(), 24, 4),
+		(InstrSet::Avx512, DType::C32) => (C32_SIMD512x4.as_slice(), C32_SIMDpack_512.as_slice(), 48, 4, 8),
+		(InstrSet::Avx512, DType::C64) => (C64_SIMD512x4.as_slice(), C64_SIMDpack_512.as_slice(), 24, 4, 4),
 	};
 
 	let m = nrows;
@@ -1744,28 +2068,20 @@ unsafe fn gemm_impl(
 	let l2 = cache[1].cache_bytes / sizeof;
 	let l3 = cache[2].cache_bytes / sizeof;
 
-	let (lhs_size, rhs_size) = pack_pages(sizeof, nr);
+	let (lhs_size, rhs_size) = pack_pages_for_orientation(dtype, instr, m, n, depth, n_threads > 1);
 
-	thread_local! {
-		static MEM: RefCell<Vec::<core::mem::MaybeUninit<Page>>> = {
-			let cache = *cache::CACHE_INFO;
-			let l3 = cache[2].cache_bytes;
-
-			let lhs_size = l3.div_ceil(size_of::<Page>());
-			let rhs_size = l3.div_ceil(size_of::<Page>());
-
-			let mut mem = Vec::with_capacity(lhs_size + rhs_size);
-			unsafe { mem.set_len(lhs_size + rhs_size) };
-			RefCell::new(mem)
+	// The packing memory: `lhs_size + rhs_size` pages, from caller-owned domain slabs
+	// (`gemm_with_packing`), from the caller's stack (`gemm_with_stack`), or lazily grown in
+	// this thread's `MEM`. All three hand the drivers the same capacities, so the blocking and
+	// the result are the same.
+	let mut run = |mem: &mut [core::mem::MaybeUninit<Page>], domain_slabs: Option<&[DomainSlab]>| {
+		let (packed_lhs, packed_rhs) = if domain_slabs.is_some() {
+			(&mut [][..], &mut [][..])
+		} else {
+			let (packed_lhs, packed_rhs) = mem.split_at_mut(lhs_size);
+			let (packed_rhs, _) = packed_rhs.split_at_mut(rhs_size);
+			(packed_lhs, packed_rhs)
 		};
-	}
-
-	// The packing memory: `lhs_size + rhs_size` pages, from the caller's stack when there is one
-	// (`gemm_with_stack`), else from this thread's `MEM`. Both hand the drivers the same
-	// capacities, so the blocking, and the result, are the same.
-	let mut run = |mem: &mut [core::mem::MaybeUninit<Page>]| {
-		let (packed_lhs, packed_rhs) = mem.split_at_mut(lhs_size);
-		let (packed_rhs, _) = packed_rhs.split_at_mut(rhs_size);
 		// Amortize packing over at least four microtiles in each direction.
 		// Small/strided products continue through the general driver. The f64
 		// floor is per family: 16 L2 elements on Haswell (the floor measured in
@@ -1948,81 +2264,60 @@ unsafe fn gemm_impl(
 						&mut Position { row: 0, col: 0 },
 					);
 				} else {
-					let (row_chunk, col_chunk, rowmajor) = if n_threads > 1 {
-						(
-							//
-							[m, m, m, l3 / 16 * 16, mr],
-							[n, n, n, l3 / 16 * 16, nr],
-							false,
-						)
-					} else if true {
-						(
-							//
-							[m, l3, l2, l2 / 2, mr],
-							[n, 2 * l3, l3 / 2, l2, nr],
-							true,
-						)
-					} else {
-						(
-							//
-							[2 * l3, l3 / 2, l3 / 2, l2, mr],
-							[l3, l3 / 2, l2 / 2, l1, nr],
-							false,
-						)
-					};
-
-					let mut row_chunk = row_chunk.map(|r| if r == mr { mr } else { r.next_multiple_of(16) });
-					let mut col_chunk = col_chunk.map(|c| c.next_multiple_of(nr));
-
-					let q = row_chunk.len();
-					{
-						for i in (1..q - 1).rev() {
-							if row_chunk[i - 1] > l3 / 2 && row_chunk[i - 1] < l3 {
-								row_chunk[i - 1] = l3 / 2;
-							}
-							if row_chunk[i - 1] >= l3 {
-								row_chunk[i - 1] = Ord::min(row_chunk[i - 1], 2 * row_chunk[i]);
-							}
-							// this step is the last one because we want to enforce that the chunk size is at least
-							// as large as the ones that are nested within it
-							row_chunk[i - 1] = Ord::max(row_chunk[i - 1].next_multiple_of(row_chunk[i]), row_chunk[i]);
-						}
-						for i in (1..q - 1).rev() {
-							if col_chunk[i - 1] > l3 / 2 && col_chunk[i - 1] < l3 {
-								col_chunk[i - 1] = l3 / 2;
-							}
-							if col_chunk[i - 1] >= l3 {
-								col_chunk[i - 1] = Ord::min(col_chunk[i - 1], 2 * col_chunk[i]);
-							}
-							col_chunk[i - 1] = Ord::max(col_chunk[i - 1].next_multiple_of(col_chunk[i]), col_chunk[i]);
-						}
-					}
+					let (row_chunk, col_chunk, packed_lhs_rs, packed_rhs_cs) =
+						plan_chunks(m, n, kc, sizeof, mr, nr, l2, l3, n_threads > 1);
 
 					let all_lhs_rs = row_chunk.map(|m| m as isize * lhs_rs);
 					let all_rhs_cs = col_chunk.map(|n| n as isize * rhs_cs);
 
-					let mut packed_lhs_rs = row_chunk.map(|x| if x > l3 / 2 { 0 } else { (x * kc * sizeof) as isize });
-					let mut packed_rhs_cs = col_chunk.map(|x| if x > l3 / 2 { 0 } else { (x * kc * sizeof) as isize });
-					packed_lhs_rs[0] = 0;
-					packed_rhs_cs[0] = 0;
+					let lhs_need = packed_extent_bytes(m, &row_chunk, &packed_lhs_rs, simd_len, kc, sizeof);
+					let rhs_need = if pack_rhs {
+						packed_extent_bytes(n, &col_chunk, &packed_rhs_cs, nr, kc, sizeof)
+					} else {
+						0
+					};
+					assert!(lhs_size * size_of::<Page>() >= lhs_need);
+					assert!(rhs_size * size_of::<Page>() >= rhs_need);
+					if domain_slabs.is_some() {
+						debug_assert!(packed_lhs_rs[..4].iter().all(|&x| x == 0));
+						debug_assert!(packed_rhs_cs[..4].iter().all(|&x| x == 0));
+					}
 
-					assert!(lhs_size * size_of::<Page>() >= row_chunk[q - 2] * kc * sizeof);
-					assert!(rhs_size * size_of::<Page>() >= col_chunk[q - 2] * kc * sizeof);
+					let packed_lhs_ptr = if !pack_lhs {
+						lhs as *mut ()
+					} else if let Some(slabs) = domain_slabs {
+						slabs[0].packed_lhs
+					} else {
+						packed_lhs.as_mut_ptr() as *mut ()
+					};
+					let packed_rhs_ptr = if !pack_rhs {
+						rhs as *mut ()
+					} else if let Some(slabs) = domain_slabs {
+						slabs[0].packed_rhs
+					} else {
+						packed_rhs.as_mut_ptr() as *mut ()
+					};
 
+					// SAFETY: Packing buffers (either single-slab `packed_lhs`/`packed_rhs` or
+					// per-domain `domain_slabs`) have been asserted to cover `lhs_need` and
+					// `rhs_need`, and caller upholds operand pointer validity.
 					unsafe {
 						kernel_with(
 							n_threads,
 							fork,
 							scratch.as_mut(),
+							domain_slabs,
+							pack_lhs,
+							pack_rhs,
 							microkernel,
 							pack,
 							mr,
 							nr,
 							sizeof,
 							lhs,
-							if pack_lhs { packed_lhs.as_mut_ptr() as *mut () } else { lhs as *mut () },
+							packed_lhs_ptr,
 							rhs,
-							if pack_rhs { packed_rhs.as_mut_ptr() as *mut () } else { rhs as *mut () },
+							packed_rhs_ptr,
 							nrows,
 							ncols,
 							&row_chunk,
@@ -2059,9 +2354,54 @@ unsafe fn gemm_impl(
 		}
 	};
 
+	let needed_pages = lhs_size + rhs_size;
+
+	if let Some(domains) = domains {
+		if cfg!(feature = "rayon") && n_threads > 1 {
+			let mut stack_slabs = [DomainSlab {
+				start: 0,
+				end: 0,
+				packed_lhs: null_mut(),
+				packed_rhs: null_mut(),
+			}; MAX_STACK_DOMAINS];
+			let mut heap_slabs = Vec::new();
+			let slabs: &mut [DomainSlab] = if domains.len() <= MAX_STACK_DOMAINS {
+				&mut stack_slabs[..domains.len()]
+			} else {
+				heap_slabs.resize(
+					domains.len(),
+					DomainSlab {
+						start: 0,
+						end: 0,
+						packed_lhs: null_mut(),
+						packed_rhs: null_mut(),
+					},
+				);
+				heap_slabs.as_mut_slice()
+			};
+			for (slot, dom) in slabs.iter_mut().zip(domains.iter_mut()) {
+				let pages = stack_pages(dom.storage, needed_pages)
+					.expect("gemm_with_packing: domain storage is shorter than gemm_packing_bytes");
+				let (dom_lhs, dom_rhs) = pages.split_at_mut(lhs_size);
+				*slot = DomainSlab {
+					start: dom.participants.start,
+					end: dom.participants.end,
+					packed_lhs: dom_lhs.as_mut_ptr().cast(),
+					packed_rhs: dom_rhs.as_mut_ptr().cast(),
+				};
+			}
+			run(&mut [], Some(slabs));
+		} else {
+			let pages = stack_pages(domains[0].storage, needed_pages)
+				.expect("gemm_with_packing: domain storage is shorter than gemm_packing_bytes");
+			run(pages, None);
+		}
+		return;
+	}
+
 	if let Some(stack) = stack {
-		let pages = stack_pages(stack, lhs_size + rhs_size).expect("gemm_with_stack: the stack is shorter than gemm_stack_bytes");
-		run(pages);
+		let pages = stack_pages(stack, needed_pages).expect("gemm_with_stack: the stack is shorter than gemm_stack_bytes");
+		run(pages, None);
 		return;
 	}
 
@@ -2075,34 +2415,251 @@ unsafe fn gemm_impl(
 				&mut *storage
 			},
 			Err(_) => {
-				alloc = Vec::with_capacity(lhs_size + rhs_size);
-
+				alloc = Vec::with_capacity(needed_pages);
 				&mut alloc
 			},
 		};
-		if mem.len() < lhs_size + rhs_size {
-			mem.reserve_exact(lhs_size + rhs_size);
-			unsafe { mem.set_len(lhs_size + rhs_size) };
+		if mem.len() < needed_pages {
+			mem.reserve_exact(needed_pages - mem.len());
+			// SAFETY: `MaybeUninit<Page>` requires no initialisation, and `reserve_exact`
+			// guaranteed `mem.capacity() >= needed_pages`.
+			unsafe { mem.set_len(needed_pages) };
 		}
-		run(mem);
+		run(&mut mem[..needed_pages], None);
 	});
 }
 
 #[repr(align(4096))]
 struct Page([u8; 4096]);
 
-/// The pages of packed lhs and packed rhs `gemm_impl` uses for elements of `sizeof` bytes and
-/// register blocks `nr` columns wide: one L3 each (the lhs rounded to 16 rows, the rhs to `nr`
-/// columns). They do not depend on the shape.
-fn pack_pages(sizeof: usize, nr: usize) -> (usize, usize) {
+thread_local! {
+	static MEM: RefCell<Vec<core::mem::MaybeUninit<Page>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+const fn dtype_layout(dtype: DType) -> (usize, bool) {
+	match dtype {
+		DType::F32 => (4, false),
+		DType::F64 => (8, false),
+		DType::C32 => (8, true),
+		DType::C64 => (16, true),
+	}
+}
+
+#[inline]
+const fn kernel_geometry(instr: InstrSet, dtype: DType, nrows: usize) -> (usize, usize, usize) {
+	match (instr, dtype) {
+		(InstrSet::Avx256, DType::F32) => (24, 4, 8),
+		(InstrSet::Avx256, DType::F64) => (12, 4, 4),
+		(InstrSet::Avx256, DType::C32) => (12, 4, 4),
+		(InstrSet::Avx256, DType::C64) => (6, 4, 2),
+		(InstrSet::Avx512, DType::F32) => (96, 4, 16),
+		(InstrSet::Avx512, DType::F64) => {
+			if nrows > 48 {
+				(48, 4, 8)
+			} else {
+				(24, 8, 8)
+			}
+		},
+		(InstrSet::Avx512, DType::C32) => (48, 4, 8),
+		(InstrSet::Avx512, DType::C64) => (24, 4, 4),
+	}
+}
+
+/// Computes the 5-level blocking hierarchy and packed strides used by `kernel_imp`.
+#[allow(clippy::too_many_arguments)]
+fn plan_chunks(
+	m: usize,
+	n: usize,
+	kc: usize,
+	sizeof: usize,
+	mr: usize,
+	nr: usize,
+	l2_r: usize,
+	l3_r: usize,
+	parallel: bool,
+) -> ([usize; 5], [usize; 5], [isize; 5], [isize; 5]) {
+	let (row_chunk, col_chunk) = if parallel {
+		([m, m, m, l3_r / 16 * 16, mr], [n, n, n, l3_r / 16 * 16, nr])
+	} else {
+		([m, l3_r, l2_r, l2_r / 2, mr], [n, 2 * l3_r, l3_r / 2, l2_r, nr])
+	};
+
+	let mut row_chunk = row_chunk.map(|r| if r == mr { mr } else { r.next_multiple_of(16) });
+	let mut col_chunk = col_chunk.map(|c| c.next_multiple_of(nr));
+
+	let q = row_chunk.len();
+	for i in (1..q - 1).rev() {
+		if row_chunk[i - 1] > l3_r / 2 && row_chunk[i - 1] < l3_r {
+			row_chunk[i - 1] = l3_r / 2;
+		}
+		if row_chunk[i - 1] >= l3_r {
+			row_chunk[i - 1] = Ord::min(row_chunk[i - 1], 2 * row_chunk[i]);
+		}
+		// this step is the last one because we want to enforce that the chunk size is at least
+		// as large as the ones that are nested within it
+		row_chunk[i - 1] = Ord::max(row_chunk[i - 1].next_multiple_of(row_chunk[i]), row_chunk[i]);
+	}
+	for i in (1..q - 1).rev() {
+		if col_chunk[i - 1] > l3_r / 2 && col_chunk[i - 1] < l3_r {
+			col_chunk[i - 1] = l3_r / 2;
+		}
+		if col_chunk[i - 1] >= l3_r {
+			col_chunk[i - 1] = Ord::min(col_chunk[i - 1], 2 * col_chunk[i]);
+		}
+		col_chunk[i - 1] = Ord::max(col_chunk[i - 1].next_multiple_of(col_chunk[i]), col_chunk[i]);
+	}
+
+	let mut packed_lhs_rs = row_chunk.map(|x| if x > l3_r / 2 { 0 } else { (x * kc * sizeof) as isize });
+	let mut packed_rhs_cs = col_chunk.map(|x| if x > l3_r / 2 { 0 } else { (x * kc * sizeof) as isize });
+	packed_lhs_rs[0] = 0;
+	packed_rhs_cs[0] = 0;
+	(row_chunk, col_chunk, packed_lhs_rs, packed_rhs_cs)
+}
+
+/// Exact maximum byte extent `kernel_imp` writes/reads in one packed operand buffer for
+/// `extent` rows (or columns), given the 5-level `chunks` and packed `strides`.
+fn packed_extent_bytes(extent: usize, chunks: &[usize; 5], strides: &[isize; 5], leaf_align: usize, kc: usize, sizeof: usize) -> usize {
+	fn rec(d: usize, ext: usize, chunks: &[usize; 5], strides: &[isize; 5], leaf_align: usize, kc: usize, sizeof: usize) -> usize {
+		if ext == 0 {
+			return 0;
+		}
+		if d == 4 {
+			return ext.next_multiple_of(leaf_align) * kc * sizeof;
+		}
+		let c = chunks[d];
+		if strides[d] == 0 {
+			rec(d + 1, ext.min(c), chunks, strides, leaf_align, kc, sizeof)
+		} else {
+			let full = ext / c;
+			let rem = ext % c;
+			let stride = strides[d] as usize;
+			let mut best = 0;
+			if full > 0 {
+				best = best.max((full - 1) * stride + rec(d + 1, c, chunks, strides, leaf_align, kc, sizeof));
+			}
+			if rem > 0 {
+				best = best.max(full * stride + rec(d + 1, rem, chunks, strides, leaf_align, kc, sizeof));
+			}
+			best
+		}
+	}
+	rec(0, extent, chunks, strides, leaf_align, kc, sizeof)
+}
+
+/// The L3 upper cap on packed lhs and packed rhs pages for elements of `sizeof` bytes and
+/// register blocks `nr` columns wide: one L3 each (lhs rounded to 16 rows, rhs to `nr` columns).
+fn pack_pages_l3_cap(sizeof: usize, nr: usize) -> (usize, usize) {
 	let l3 = cache::CACHE_INFO[2].cache_bytes / sizeof;
 	let lhs_size = (l3.next_multiple_of(16) * sizeof).div_ceil(size_of::<Page>());
 	let rhs_size = (l3.next_multiple_of(nr) * sizeof).div_ceil(size_of::<Page>());
 	(lhs_size, rhs_size)
 }
 
+/// Shape-dependent `(lhs_pages, rhs_pages)` required for one orientation `(m, n, depth)` of a
+/// product of `dtype` with `instr`, in single-threaded (`parallel == false`) or parallel
+/// (`parallel == true`) execution.
+fn pack_pages_for_orientation(dtype: DType, instr: InstrSet, m: usize, n: usize, depth: usize, parallel: bool) -> (usize, usize) {
+	if m == 0 || n == 0 || depth == 0 {
+		return (0, 0);
+	}
+	let (sizeof, _) = dtype_layout(dtype);
+	let (mr, nr, simd_len) = kernel_geometry(instr, dtype, m);
+	let cache = *cache::CACHE_INFO;
+	let l1 = cache[0].cache_bytes / sizeof;
+	let l2 = cache[1].cache_bytes / sizeof;
+	let l3 = cache[2].cache_bytes / sizeof;
+
+	let mut lhs_bytes = 0usize;
+	let mut rhs_bytes = 0usize;
+
+	let kc_main = depth.min(DEPTH_BLOCK);
+	let kc_tail = if depth > DEPTH_BLOCK { depth % DEPTH_BLOCK } else { 0 };
+	for kc in [kc_main, kc_tail] {
+		if kc == 0 {
+			continue;
+		}
+		let f = kc.div_ceil(64);
+		let l2_r = l2 / 64 / f;
+		let l3_r = l3 / 64 / f;
+		let tall = m >= 3 * n / 2 && m >= l3_r;
+		let small_colmajor = !parallel && !tall && m < l2_r && n < l2_r;
+		if small_colmajor {
+			lhs_bytes = lhs_bytes.max(m.next_multiple_of(simd_len) * kc * sizeof);
+		} else {
+			let (row_chunk, col_chunk, packed_lhs_rs, packed_rhs_cs) = plan_chunks(m, n, kc, sizeof, mr, nr, l2_r, l3_r, parallel);
+			lhs_bytes = lhs_bytes.max(packed_extent_bytes(m, &row_chunk, &packed_lhs_rs, simd_len, kc, sizeof));
+			if tall {
+				rhs_bytes = rhs_bytes.max(packed_extent_bytes(n, &col_chunk, &packed_rhs_cs, nr, kc, sizeof));
+			}
+		}
+	}
+
+	let mut lhs_pages = lhs_bytes.div_ceil(size_of::<Page>());
+	let mut rhs_pages = rhs_bytes.div_ceil(size_of::<Page>());
+
+	// Single-threaded AVX2 packed f64/f32 drivers use their own L1/L2-derived panel sizing plus
+	// accumulator partials; include their exact requirement (capped at the L3 slab) whenever the
+	// shape passes their dispatch gate, so `gemm_with_stack` chooses the exact same blocking as
+	// `gemm` on Haswell, Skylake, and Raptor Lake hosts.
+	if !parallel && instr == InstrSet::Avx256 && m >= 32 && n >= 24 && depth >= 32 {
+		let (cap_lhs, cap_rhs) = pack_pages_l3_cap(sizeof, nr);
+		let cap_lhs_elems = cap_lhs * size_of::<Page>() / sizeof;
+		let cap_rhs_elems = cap_rhs * size_of::<Page>() / sizeof;
+		match dtype {
+			DType::F64 if m.saturating_mul(n).saturating_mul(depth) > l2.saturating_mul(packed_avx2::floor_factor()) => {
+				// packed_avx2::multiply (MR = 8, NR = 6)
+				let kc_a = (l1 / 14 * 2 / 3 / 16 * 16).max(16).min(depth);
+				let mc_a = l2 / kc_a / 2 / 8 * 8;
+				let row_pitch = m.next_multiple_of(8);
+				let split = depth.min(DEPTH_BLOCK) > kc_a;
+				let a_elems = mc_a
+					.saturating_mul(kc_a)
+					.saturating_add(if split { row_pitch.saturating_mul(n.next_multiple_of(6)) } else { 0 })
+					.min(cap_lhs_elems);
+				let b_elems = n.next_multiple_of(6).saturating_mul(kc_a).min(cap_rhs_elems);
+				lhs_pages = lhs_pages.max((a_elems * sizeof).div_ceil(size_of::<Page>()));
+				rhs_pages = rhs_pages.max((b_elems * sizeof).div_ceil(size_of::<Page>()));
+
+				// packed_avx2::stream_rhs::multiply (MR = 8, depth <= DEPTH_BLOCK + 1)
+				if depth <= DEPTH_BLOCK + 1 {
+					let d_s = depth.min(DEPTH_BLOCK);
+					let pitch = 8 * d_s;
+					let ways = cache[1].associativity;
+					let ways_room = if ways >= 4 { l2 / ways } else { 0 };
+					let block_rows = ((l2 / 2).saturating_sub(ways_room) / pitch).max(1) * 8;
+					let s_a_elems = 2usize.saturating_mul(block_rows).saturating_mul(d_s).max(pitch).min(cap_lhs_elems);
+					let s_b_elems = (2 * d_s).min(cap_rhs_elems);
+					lhs_pages = lhs_pages.max((s_a_elems * sizeof).div_ceil(size_of::<Page>()));
+					rhs_pages = rhs_pages.max((s_b_elems * sizeof).div_ceil(size_of::<Page>()));
+				}
+			},
+			DType::F32 if m.saturating_mul(n).saturating_mul(depth) > l2.saturating_mul(packed_avx2_f32::floor_factor()) => {
+				// packed_avx2_f32::multiply (MR = 16, NR = 6)
+				let kc_a = (l1 / 22 * 2 / 3 / 16 * 16).max(16).min(depth);
+				let mc_a = l2 / kc_a / 2 / 16 * 16;
+				let row_pitch = m.next_multiple_of(16);
+				let split = depth.min(DEPTH_BLOCK) > kc_a;
+				let a_elems = mc_a
+					.saturating_mul(kc_a)
+					.saturating_add(if split { row_pitch.saturating_mul(n.next_multiple_of(6)) } else { 0 })
+					.min(cap_lhs_elems);
+				let b_elems = n.next_multiple_of(6).saturating_mul(kc_a).min(cap_rhs_elems);
+				lhs_pages = lhs_pages.max((a_elems * sizeof).div_ceil(size_of::<Page>()));
+				rhs_pages = rhs_pages.max((b_elems * sizeof).div_ceil(size_of::<Page>()));
+			},
+			_ => {},
+		}
+	}
+
+	(lhs_pages, rhs_pages)
+}
+
 /// `count` pages at the first page boundary of `stack`, or `None` when it is too short.
 fn stack_pages(stack: &mut [core::mem::MaybeUninit<u8>], count: usize) -> Option<&mut [core::mem::MaybeUninit<Page>]> {
+	if count == 0 {
+		return Some(&mut []);
+	}
 	let skip = stack.as_mut_ptr().align_offset(align_of::<Page>());
 	let bytes = count.checked_mul(size_of::<Page>())?;
 	if skip > stack.len() || stack.len() - skip < bytes {
@@ -2114,29 +2671,51 @@ fn stack_pages(stack: &mut [core::mem::MaybeUninit<u8>], count: usize) -> Option
 }
 
 /// Bytes of caller memory [`gemm_with_stack`] needs for a `nrows x ncols` product of depth
-/// `depth` of `dtype` with `instr`: the packing memory of one thread (one L3 for the packed lhs,
-/// one for the packed rhs, in 4096-byte pages) plus 4095 bytes to align it, so that any
-/// `&mut [MaybeUninit<u8>]` of this length will do.
+/// `depth` of `dtype` with `instr`: the exact shape-dependent packing pages for one thread plus
+/// 4095 bytes to align them to a page boundary, so any `&mut [MaybeUninit<u8>]` of this length
+/// suffices regardless of alignment, strides, or orientation (the kernel may transpose the
+/// product).
 ///
-/// It does not depend on the strides, and covers both orientations (the kernel may transpose
-/// the product) and every register blocking `instr` can pick for `dtype`. It is the memory the
-/// thread-local buffer of [`gemm`] holds, and it does not grow with the shape: the drivers
-/// block the product to fit it. It is 0 exactly when `nrows == 0 || ncols == 0`; otherwise
-/// it is the full bound even for `depth == 0`, so one bound covers every accumulation.
+/// Small shapes ask only for what their blocking actually packs (for example, `64 x 64 x 64`
+/// asks for tens of KiB, well under L2), while large shapes keep the L3-bounded blocking of
+/// [`gemm`]. Returns `0` when `nrows == 0 || ncols == 0 || depth == 0`.
 pub fn gemm_stack_bytes(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize) -> usize {
-	let _ = (instr, depth);
-	if nrows == 0 || ncols == 0 {
+	if nrows == 0 || ncols == 0 || depth == 0 {
 		return 0;
 	}
-	let sizeof = match dtype {
-		DType::F32 => 4,
-		DType::F64 => 8,
-		DType::C32 => 8,
-		DType::C64 => 16,
-	};
-	// `nr` is 4, or 8 for the narrow AVX-512 `f64` kernel; the wider rounding bounds both
-	let (lhs_size, rhs_size) = pack_pages(sizeof, 8);
-	(lhs_size + rhs_size) * size_of::<Page>() + (align_of::<Page>() - 1)
+	let (l1, r1) = pack_pages_for_orientation(dtype, instr, nrows, ncols, depth, false);
+	let (l2, r2) = pack_pages_for_orientation(dtype, instr, ncols, nrows, depth, false);
+	let pages = (l1 + r1).max(l2 + r2);
+	if pages == 0 {
+		0
+	} else {
+		pages * size_of::<Page>() + (align_of::<Page>() - 1)
+	}
+}
+
+/// Bytes of caller-supplied packing storage each [`PackDomain`] needs in [`gemm_with_packing`]
+/// for a `nrows x ncols` product of depth `depth` of `dtype` with `instr`.
+///
+/// Covers both orientations (the kernel may transpose the product) and both parallel
+/// (`fork.width() > 1`) and inline (`fork.width() <= 1`) execution, including 4095 bytes of
+/// page-alignment padding so any `&mut [MaybeUninit<u8>]` of this length suffices. Small shapes
+/// ask only for what their blocking packs; large shapes keep the L3-bounded blocking of
+/// [`gemm_with`]. Returns `0` when `nrows == 0 || ncols == 0 || depth == 0`.
+pub fn gemm_packing_bytes(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize) -> usize {
+	if nrows == 0 || ncols == 0 || depth == 0 {
+		return 0;
+	}
+	let mut pages = 0usize;
+	for parallel in [false, true] {
+		let (l1, r1) = pack_pages_for_orientation(dtype, instr, nrows, ncols, depth, parallel);
+		let (l2, r2) = pack_pages_for_orientation(dtype, instr, ncols, nrows, depth, parallel);
+		pages = pages.max(l1 + r1).max(l2 + r2);
+	}
+	if pages == 0 {
+		0
+	} else {
+		pages * size_of::<Page>() + (align_of::<Page>() - 1)
+	}
 }
 
 /// [`gemm`] on one thread, with the packing memory taken from `stack` instead of the
@@ -2192,6 +2771,8 @@ pub unsafe fn gemm_with_stack(
 		stack.len() >= gemm_stack_bytes(dtype, instr, nrows, ncols, depth),
 		"gemm_with_stack: the stack is shorter than gemm_stack_bytes"
 	);
+	// SAFETY: Caller upholds the `gemm` safety contract, and `stack` holds at least
+	// `gemm_stack_bytes` bytes.
 	unsafe {
 		gemm_impl(
 			dtype, itype, instr, nrows, ncols, depth, dst, dst_rs, dst_cs, dst_row_idx, dst_col_idx, dst_kind, beta, lhs, lhs_rs, lhs_cs,
@@ -2200,6 +2781,7 @@ pub unsafe fn gemm_with_stack(
 			None,
 			None,
 			Some(stack),
+			None,
 		)
 	}
 }
@@ -2235,11 +2817,15 @@ pub unsafe fn kernel(
 	pos: Position,
 	info: &MicrokernelInfo,
 ) {
+	// SAFETY: Caller upholds the `kernel` safety contract.
 	unsafe {
 		kernel_with(
 			n_threads,
 			None,
 			None,
+			None,
+			!core::ptr::eq(packed_lhs, lhs),
+			!core::ptr::eq(packed_rhs, rhs),
 			microkernel,
 			pack,
 			mr,
@@ -2265,14 +2851,19 @@ pub unsafe fn kernel(
 	}
 }
 
-/// [`kernel`] with an optional executor: `fork = Some(f)` runs the parallel stages on `f`
-/// (and `n_threads` must be `f.width()`), `None` runs them on spindle's pool. `scratch`
-/// supplies the job tables of the parallel stages; without it (or when it is too short for
-/// this subproblem) they are allocated for the call.
+/// [`kernel`] with an optional executor, optional job-table scratch, and optional per-domain
+/// packing slabs: `fork = Some(f)` runs the parallel stages on `f` (and `n_threads` must be
+/// `f.width()`), `None` runs them on spindle's pool. `scratch` supplies the job tables of the
+/// parallel stages; without it (or when it is too short for this subproblem) they are allocated
+/// for the call.
+#[allow(clippy::too_many_arguments)]
 unsafe fn kernel_with(
 	n_threads: usize,
 	fork: Option<&dyn Fork>,
 	scratch: Option<&mut MilliScratch<'_>>,
+	domain_slabs: Option<&[DomainSlab]>,
+	pack_lhs: bool,
+	pack_rhs: bool,
 	microkernel: &[unsafe extern "C" fn()],
 	pack: &[unsafe extern "C" fn()],
 
@@ -2302,41 +2893,112 @@ unsafe fn kernel_with(
 	pos: Position,
 	info: &MicrokernelInfo,
 ) {
+	let mut seq = Milli { mr, nr, sizeof };
+	#[cfg(feature = "rayon")]
+	let mut par;
+	#[cfg(feature = "rayon")]
+	let mut owned_tables: Option<Vec<AtomicU8>> = None;
+	#[cfg(feature = "rayon")]
+	let mut owned_gtids: Option<Vec<CachePaddedAtomicUsize>> = None;
+
+	// SAFETY: Caller upholds the `kernel` safety contract; any `MilliScratch` subslices cast to
+	// `AtomicU8` / `CachePaddedAtomicUsize` are checked for bounds and alignment and zero-filled
+	// before forming the typed mutable references.
 	unsafe {
-		let mut seq = Milli { mr, nr, sizeof };
-		#[cfg(feature = "rayon")]
-		let mut par;
-		#[cfg(feature = "rayon")]
-		let mut owned = None;
 		kernel_imp(
 			#[cfg(feature = "rayon")]
 			if n_threads > 1 {
 				par = {
-					let max_i = nrows.div_ceil(mr);
-					let max_j = ncols.div_ceil(nr);
-
-					let (pack_lhs_job, pack_rhs_job): (&mut [AtomicU8], &mut [AtomicU8]) = match scratch {
-						// one buffer, split here: `gemm_impl` may have swapped the two
-						// dimensions, so the split point is per call
-						Some(s) if s.tables.len() >= max_i.saturating_add(max_j) => {
-							let (lhs, rhs) = s.tables.split_at_mut(max_i);
-							(lhs, &mut rhs[..max_j])
-						},
-						_ => {
-							let lhs = (0..max_i).map(|_| AtomicU8::new(0)).collect::<Vec<_>>();
-							let rhs = (0..max_j).map(|_| AtomicU8::new(0)).collect::<Vec<_>>();
-							let tables = owned.insert((lhs, rhs));
-							(tables.0.as_mut_slice(), tables.1.as_mut_slice())
-						},
+					let num_domains = domain_slabs.map_or(1, |s| s.len());
+					let leaf_max_rows = row_chunk
+						.iter()
+						.take(row_chunk.len().saturating_sub(1))
+						.copied()
+						.fold(nrows, usize::min);
+					let leaf_max_cols = col_chunk
+						.iter()
+						.take(col_chunk.len().saturating_sub(1))
+						.copied()
+						.fold(ncols, usize::min);
+					let max_i = leaf_max_rows.div_ceil(mr);
+					let max_j = leaf_max_cols.div_ceil(nr);
+					let per_domain = max_i.saturating_add(max_j);
+					let table_stride = if num_domains <= 1 {
+						per_domain
+					} else {
+						per_domain.div_ceil(CACHE_LINE_BYTES) * CACHE_LINE_BYTES
 					};
+					let tables_bytes = num_domains * table_stride;
+					let need_extra_gtids = num_domains > MAX_STACK_DOMAINS;
+					let gtids_bytes = if need_extra_gtids { num_domains * CACHE_LINE_BYTES } else { 0 };
+
+					let (pack_tables, extra_gtids): (&mut [AtomicU8], Option<&mut [CachePaddedAtomicUsize]>) =
+						if let Some(s) = scratch {
+							let skip = if num_domains <= 1 {
+								0
+							} else {
+								s.tables.as_mut_ptr().align_offset(CACHE_LINE_BYTES)
+							};
+							let total_bytes = tables_bytes.saturating_add(gtids_bytes);
+							if skip <= s.tables.len() && s.tables.len() - skip >= total_bytes {
+								let base = s.tables.as_mut_ptr().add(skip);
+								// Zero-initialise the exact subslice we hand to `MilliPar`.
+								core::ptr::write_bytes(base, 0, total_bytes);
+								// SAFETY: `base` is valid for `tables_bytes` initialised zero bytes,
+								// and `AtomicU8` has size 1, align 1, and valid all-zero representation.
+								let tables = core::slice::from_raw_parts_mut(base.cast::<AtomicU8>(), tables_bytes);
+								let gtids = if need_extra_gtids {
+									let gptr = base.add(tables_bytes);
+									// SAFETY: `num_domains > 64 > 1`, so `base` is 64-byte aligned and
+									// `tables_bytes` is a multiple of 64; `gptr` is 64-byte aligned,
+									// valid for `num_domains * 64` initialised zero bytes, and
+									// `CachePaddedAtomicUsize` is `#[repr(C, align(64))]` of size 64
+									// with valid all-zero representation.
+									Some(core::slice::from_raw_parts_mut(gptr.cast::<CachePaddedAtomicUsize>(), num_domains))
+								} else {
+									None
+								};
+								(tables, gtids)
+							} else {
+								let tables = owned_tables.insert((0..tables_bytes).map(|_| AtomicU8::new(0)).collect());
+								let gtids = if need_extra_gtids {
+									Some(
+										owned_gtids
+											.insert((0..num_domains).map(|_| CachePaddedAtomicUsize(AtomicUsize::new(0))).collect())
+											.as_mut_slice(),
+									)
+								} else {
+									None
+								};
+								(tables.as_mut_slice(), gtids)
+							}
+						} else {
+							let tables = owned_tables.insert((0..tables_bytes).map(|_| AtomicU8::new(0)).collect());
+							let gtids = if need_extra_gtids {
+								Some(
+									owned_gtids
+										.insert((0..num_domains).map(|_| CachePaddedAtomicUsize(AtomicUsize::new(0))).collect())
+										.as_mut_slice(),
+								)
+							} else {
+								None
+							};
+							(tables.as_mut_slice(), gtids)
+						};
 
 					MilliPar {
 						mr,
 						nr,
 						sizeof,
 						hyper: 1,
-						pack_lhs_job,
-						pack_rhs_job,
+						pack_tables,
+						max_i,
+						max_j,
+						table_stride,
+						extra_gtids,
+						domains: domain_slabs,
+						pack_lhs,
+						pack_rhs,
 						n_threads,
 						fork,
 					}
@@ -4525,6 +5187,313 @@ mod tests_lockstep_fork {
 				assert_eq!(product(m, n, k, Some(&Lockstep(4))), want, "lockstep {m}x{n}x{k}");
 			}
 			assert_eq!(product(m, n, k, Some(&Sequential(4))), want, "sequential {m}x{n}x{k}");
+		}
+	}
+}
+
+#[cfg(test)]
+mod packing_storage_tests {
+	use super::*;
+	use core::mem::MaybeUninit;
+
+	struct SeqFork(usize);
+	impl Fork for SeqFork {
+		fn width(&self) -> usize {
+			self.0
+		}
+		fn run(&self, f: &(dyn Fn(usize) + Sync)) {
+			for j in 0..self.0 {
+				f(j);
+			}
+		}
+	}
+
+	/// `gemm_with_stack` and `gemm_with_packing` never touch the thread-local `MEM` buffer.
+	#[test]
+	fn caller_supplied_entries_never_touch_thread_local_mem() {
+		let instr = if std::arch::is_x86_feature_detected!("avx512f") {
+			InstrSet::Avx512
+		} else if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+			InstrSet::Avx256
+		} else {
+			return;
+		};
+		let (m, n, k) = (128usize, 128usize, 128usize);
+		let a = vec![1.0f64; m * k];
+		let b = vec![2.0f64; k * n];
+		let alpha = 1.0f64;
+
+		let cap_after_stack = std::thread::spawn(move || {
+			let mut c = vec![0.0f64; m * n];
+			let mut stack = vec![MaybeUninit::<u8>::uninit(); gemm_stack_bytes(DType::F64, instr, m, n, k)];
+			// SAFETY: Buffers match `128x128x128` f64 column-major.
+			unsafe {
+				gemm_with_stack(
+					DType::F64,
+					IType::U64,
+					instr,
+					m,
+					n,
+					k,
+					c.as_mut_ptr().cast(),
+					1,
+					m as isize,
+					null(),
+					null(),
+					DstKind::Full,
+					Accum::Replace,
+					a.as_ptr().cast(),
+					1,
+					m as isize,
+					false,
+					null(),
+					0,
+					b.as_ptr().cast(),
+					1,
+					k as isize,
+					false,
+					(&raw const alpha).cast(),
+					&mut stack,
+				);
+			}
+			MEM.with(|mem| mem.borrow().capacity())
+		})
+		.join()
+		.unwrap();
+		assert_eq!(cap_after_stack, 0, "gemm_with_stack allocated thread-local MEM");
+
+		let a2 = vec![1.0f64; m * k];
+		let b2 = vec![2.0f64; k * n];
+		let cap_after_packing = std::thread::spawn(move || {
+			let mut c = vec![0.0f64; m * n];
+			let need = gemm_packing_bytes(DType::F64, instr, m, n, k);
+			let mut s0 = vec![MaybeUninit::<u8>::uninit(); need];
+			let mut s1 = vec![MaybeUninit::<u8>::uninit(); need];
+			let mut scratch = vec![MaybeUninit::<u8>::uninit(); MilliScratch::required_for_domains(m, n, 2)];
+			let mut domains = [
+				PackDomain {
+					participants: 0..2,
+					storage: &mut s0,
+				},
+				PackDomain {
+					participants: 2..4,
+					storage: &mut s1,
+				},
+			];
+			let fork = SeqFork(4);
+			// SAFETY: Buffers match `128x128x128` f64 column-major.
+			unsafe {
+				gemm_with_packing(
+					DType::F64,
+					IType::U64,
+					instr,
+					m,
+					n,
+					k,
+					c.as_mut_ptr().cast(),
+					1,
+					m as isize,
+					null(),
+					null(),
+					DstKind::Full,
+					Accum::Replace,
+					a2.as_ptr().cast(),
+					1,
+					m as isize,
+					false,
+					null(),
+					0,
+					b2.as_ptr().cast(),
+					1,
+					k as isize,
+					false,
+					(&raw const alpha).cast(),
+					&fork,
+					MilliScratch::from_uninit(&mut scratch),
+					&mut domains,
+				);
+			}
+			MEM.with(|mem| mem.borrow().capacity())
+		})
+		.join()
+		.unwrap();
+		assert_eq!(cap_after_packing, 0, "gemm_with_packing allocated thread-local MEM");
+	}
+
+	/// Returned `gemm_stack_bytes` equals the exact page requirement computed for the kernel plus
+	/// `align_of::<Page>() - 1`, and for `64x64x64` is well under one L3 (in fact under one L2).
+	#[test]
+	fn stack_bytes_matches_kernel_pages_and_is_small_for_64_cubed() {
+		let l2 = cache::CACHE_INFO[1].cache_bytes;
+		let l3 = cache::CACHE_INFO[2].cache_bytes;
+		for instr in [InstrSet::Avx256, InstrSet::Avx512] {
+			for dtype in [DType::F32, DType::F64, DType::C32, DType::C64] {
+				for (m, n, k) in [(1, 1, 1), (64, 64, 64), (256, 128, 96), (512, 512, 512), (4096, 64, 576)] {
+					let (l1, r1) = pack_pages_for_orientation(dtype, instr, m, n, k, false);
+					let (l2p, r2p) = pack_pages_for_orientation(dtype, instr, n, m, k, false);
+					let expected = (l1 + r1).max(l2p + r2p) * size_of::<Page>() + (align_of::<Page>() - 1);
+					assert_eq!(gemm_stack_bytes(dtype, instr, m, n, k), expected);
+				}
+				let s64 = gemm_stack_bytes(dtype, instr, 64, 64, 64);
+				assert!(s64 < l2, "{dtype:?} {instr:?}: gemm_stack_bytes(64^3)={s64} >= L2={l2}");
+				assert!(s64 * 16 < l3, "{dtype:?} {instr:?}: gemm_stack_bytes(64^3)={s64} not << L3={l3}");
+			}
+		}
+	}
+
+	/// With the Haswell packed AVX2 f64 and f32 drivers forced on, `gemm_with_stack` still matches
+	/// `gemm(..., 1)` bit-for-bit across small, medium, and multi-k shapes using shape-sized stacks.
+	#[test]
+	fn forced_packed_avx2_drivers_match_gemm_with_shape_sized_stack() {
+		if !std::arch::is_x86_feature_detected!("avx2") || !std::arch::is_x86_feature_detected!("fma") {
+			return;
+		}
+		struct ResetGates;
+		impl Drop for ResetGates {
+			fn drop(&mut self) {
+				packed_avx2::force_gate(0);
+				packed_avx2_f32::force_gate(0);
+			}
+		}
+		let _reset = ResetGates;
+		packed_avx2::force_gate(1);
+		packed_avx2_f32::force_gate(1);
+
+		for (m, n, k) in [(64, 64, 64), (256, 192, 224), (300, 200, 576), (512, 512, 512)] {
+			// f64
+			{
+				let a: Vec<f64> = (0..m * k).map(|i| ((i % 17) as f64 - 8.0) / 7.0).collect();
+				let b: Vec<f64> = (0..k * n).map(|i| ((i % 13) as f64 - 6.0) / 11.0).collect();
+				let alpha = 0.75f64;
+				let mut want = vec![0.5f64; m * n];
+				let mut got = want.clone();
+				let mut stack = vec![MaybeUninit::<u8>::uninit(); gemm_stack_bytes(DType::F64, InstrSet::Avx256, m, n, k)];
+				// SAFETY: Buffers match `(m, n, k)` f64 column-major.
+				unsafe {
+					gemm(
+						DType::F64,
+						IType::U64,
+						InstrSet::Avx256,
+						m,
+						n,
+						k,
+						want.as_mut_ptr().cast(),
+						1,
+						m as isize,
+						null(),
+						null(),
+						DstKind::Full,
+						Accum::Add,
+						a.as_ptr().cast(),
+						1,
+						m as isize,
+						false,
+						null(),
+						0,
+						b.as_ptr().cast(),
+						1,
+						k as isize,
+						false,
+						(&raw const alpha).cast(),
+						1,
+					);
+					gemm_with_stack(
+						DType::F64,
+						IType::U64,
+						InstrSet::Avx256,
+						m,
+						n,
+						k,
+						got.as_mut_ptr().cast(),
+						1,
+						m as isize,
+						null(),
+						null(),
+						DstKind::Full,
+						Accum::Add,
+						a.as_ptr().cast(),
+						1,
+						m as isize,
+						false,
+						null(),
+						0,
+						b.as_ptr().cast(),
+						1,
+						k as isize,
+						false,
+						(&raw const alpha).cast(),
+						&mut stack,
+					);
+				}
+				assert!(want.iter().zip(&got).all(|(x, y)| x.to_bits() == y.to_bits()), "f64 {m}x{n}x{k}");
+			}
+			// f32
+			{
+				let a: Vec<f32> = (0..m * k).map(|i| ((i % 17) as f32 - 8.0) / 7.0).collect();
+				let b: Vec<f32> = (0..k * n).map(|i| ((i % 13) as f32 - 6.0) / 11.0).collect();
+				let alpha = 0.75f32;
+				let mut want = vec![0.5f32; m * n];
+				let mut got = want.clone();
+				let mut stack = vec![MaybeUninit::<u8>::uninit(); gemm_stack_bytes(DType::F32, InstrSet::Avx256, m, n, k)];
+				// SAFETY: Buffers match `(m, n, k)` f32 column-major.
+				unsafe {
+					gemm(
+						DType::F32,
+						IType::U64,
+						InstrSet::Avx256,
+						m,
+						n,
+						k,
+						want.as_mut_ptr().cast(),
+						1,
+						m as isize,
+						null(),
+						null(),
+						DstKind::Full,
+						Accum::Add,
+						a.as_ptr().cast(),
+						1,
+						m as isize,
+						false,
+						null(),
+						0,
+						b.as_ptr().cast(),
+						1,
+						k as isize,
+						false,
+						(&raw const alpha).cast(),
+						1,
+					);
+					gemm_with_stack(
+						DType::F32,
+						IType::U64,
+						InstrSet::Avx256,
+						m,
+						n,
+						k,
+						got.as_mut_ptr().cast(),
+						1,
+						m as isize,
+						null(),
+						null(),
+						DstKind::Full,
+						Accum::Add,
+						a.as_ptr().cast(),
+						1,
+						m as isize,
+						false,
+						null(),
+						0,
+						b.as_ptr().cast(),
+						1,
+						k as isize,
+						false,
+						(&raw const alpha).cast(),
+						&mut stack,
+					);
+				}
+				assert!(want.iter().zip(&got).all(|(x, y)| x.to_bits() == y.to_bits()), "f32 {m}x{n}x{k}");
+			}
 		}
 	}
 }

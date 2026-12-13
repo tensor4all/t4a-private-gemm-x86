@@ -35,8 +35,8 @@ use std::mem::MaybeUninit;
 use std::sync::Mutex;
 
 use private_gemm_x86::{
-	Accum, DType, DstKind, Fork, IType, InstrSet, MilliScratch, gemm, gemm_stack_bytes, gemm_with, gemm_with_scratch, gemm_with_stack,
-	syrk_lower_block,
+	Accum, DType, DstKind, Fork, IType, InstrSet, MilliScratch, PackDomain, gemm, gemm_packing_bytes, gemm_stack_bytes, gemm_with,
+	gemm_with_packing, gemm_with_scratch, gemm_with_stack, syrk_lower_block,
 };
 
 const YMM_HI128: u64 = 1 << 2;
@@ -106,6 +106,7 @@ enum Entry {
 	Gemm,
 	GemmWith,
 	GemmWithScratch,
+	GemmWithPacking,
 	GemmWithStack,
 }
 
@@ -146,6 +147,15 @@ fn run(entry: Entry, shape: (usize, usize, usize), dtype: DType, sizeof: usize, 
 	}
 	let mut scratch_mem = match entry {
 		Entry::GemmWithScratch => vec![0u8; MilliScratch::required(m, n)],
+		Entry::GemmWithPacking => vec![0u8; MilliScratch::required_for_domains(m, n, 2)],
+		_ => Vec::new(),
+	};
+	let mut slab0 = match entry {
+		Entry::GemmWithPacking => vec![MaybeUninit::<u8>::uninit(); gemm_packing_bytes(dtype, instr, m, n, k)],
+		_ => Vec::new(),
+	};
+	let mut slab1 = match entry {
+		Entry::GemmWithPacking => vec![MaybeUninit::<u8>::uninit(); gemm_packing_bytes(dtype, instr, m, n, k)],
 		_ => Vec::new(),
 	};
 	let mut stack = match entry {
@@ -161,6 +171,19 @@ fn run(entry: Entry, shape: (usize, usize, usize), dtype: DType, sizeof: usize, 
 			Entry::Gemm => args!(gemm, 1),
 			Entry::GemmWith => args!(gemm_with, &fork),
 			Entry::GemmWithScratch => args!(gemm_with_scratch, &fork, MilliScratch::new(&mut scratch_mem)),
+			Entry::GemmWithPacking => {
+				let mut domains = [
+					PackDomain {
+						participants: 0..WIDTH / 2,
+						storage: &mut slab0,
+					},
+					PackDomain {
+						participants: WIDTH / 2..WIDTH,
+						storage: &mut slab1,
+					},
+				];
+				args!(gemm_with_packing, &fork, MilliScratch::new(&mut scratch_mem), &mut domains)
+			},
 			Entry::GemmWithStack => args!(gemm_with_stack, &mut stack),
 		}
 	}
@@ -225,6 +248,11 @@ fn gemm_with_leaves_clean_upper_vector_state_on_every_participant() {
 #[test]
 fn gemm_with_scratch_leaves_clean_upper_vector_state_on_every_participant() {
 	check_entry(Entry::GemmWithScratch);
+}
+
+#[test]
+fn gemm_with_packing_leaves_clean_upper_vector_state_on_every_participant() {
+	check_entry(Entry::GemmWithPacking);
 }
 
 #[test]
