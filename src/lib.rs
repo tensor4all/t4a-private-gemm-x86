@@ -912,6 +912,47 @@ unsafe impl<T> Sync for ForceSync<T> {}
 unsafe impl<T> Send for ForceSync<T> {}
 
 #[cfg(feature = "rayon")]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+struct MilliParTiling {
+	tall: bool,
+	wide: bool,
+	mf: usize,
+	nf: usize,
+}
+
+#[cfg(feature = "rayon")]
+fn milli_par_tiling(
+	nrows: usize,
+	ncols: usize,
+	depth: usize,
+	mr: usize,
+	nr: usize,
+	sizeof: usize,
+	n_threads: usize,
+	l3_bytes: usize,
+) -> MilliParTiling {
+	let f = Ord::min(8, depth.div_ceil(64));
+	let l3 = l3_bytes / sizeof / 64 / f;
+	// `gemm_impl` caps each parallel block to `l3 / 16 * 16` rows, so compare against that
+	// rounded-down block height (keeping `l3` directly only if `l3 < 16`).
+	let l3_block = if l3 >= 16 { l3 / 16 * 16 } else { l3 };
+
+	let tall = nrows >= 3 * ncols / 2 && nrows >= l3_block;
+	let wide = ncols >= 2 * nrows;
+
+	let mut mf = Ord::clamp(nrows.div_ceil(mr).div_ceil(2 * n_threads), 2, 4);
+	if tall {
+		mf = 16 / f;
+	}
+	if wide {
+		mf = 2;
+	}
+	let nf = 32 / nr;
+
+	MilliParTiling { tall, wide, mf, nf }
+}
+
+#[cfg(feature = "rayon")]
 unsafe impl Millikernel for MilliPar<'_> {
 	unsafe fn call(
 		&mut self,
@@ -940,22 +981,16 @@ unsafe impl Millikernel for MilliPar<'_> {
 		self.pack_lhs_job.fill_with(|| AtomicU8::new(0));
 		self.pack_rhs_job.fill_with(|| AtomicU8::new(0));
 
-		let f = Ord::min(8, milli.0.micro.depth.div_ceil(64));
-		let l3 = CACHE_INFO[2].cache_bytes / f;
-
-		let tall = nrows >= l3;
-		let wide = ncols >= 2 * nrows;
-
-		let mut mf = Ord::clamp(nrows.div_ceil(self.mr).div_ceil(2 * self.n_threads), 2, 4);
-		if tall {
-			mf = 16 / f;
-		}
-		if wide {
-			mf = 2;
-		}
-		let par_rows = nrows.div_ceil(mf * self.mr);
-		let nf = Ord::clamp(ncols.div_ceil(self.nr).div_ceil(8 * self.n_threads) * par_rows, 1, 1024 / f);
-		let nf = 32 / self.nr;
+		let MilliParTiling { tall, wide, mf, nf } = milli_par_tiling(
+			nrows,
+			ncols,
+			milli.0.micro.depth,
+			self.mr,
+			self.nr,
+			self.sizeof,
+			self.n_threads,
+			CACHE_INFO[2].cache_bytes,
+		);
 
 		let n = nrows.div_ceil(mf * self.mr) * ncols.div_ceil(nf * self.nr);
 
@@ -4525,6 +4560,254 @@ mod tests_lockstep_fork {
 				assert_eq!(product(m, n, k, Some(&Lockstep(4))), want, "lockstep {m}x{n}x{k}");
 			}
 			assert_eq!(product(m, n, k, Some(&Sequential(4))), want, "sequential {m}x{n}x{k}");
+		}
+	}
+}
+
+#[cfg(all(test, feature = "rayon"))]
+mod tests_milli_par_tiling {
+	use super::*;
+
+	struct ScopeFork(usize);
+
+	impl Fork for ScopeFork {
+		fn width(&self) -> usize {
+			self.0
+		}
+
+		fn run(&self, f: &(dyn Fn(usize) + Sync)) {
+			std::thread::scope(|s| {
+				for j in 1..self.0 {
+					s.spawn(move || f(j));
+				}
+				f(0);
+			});
+		}
+	}
+
+	fn instr_sets() -> Vec<InstrSet> {
+		let mut out = Vec::new();
+		if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+			out.push(InstrSet::Avx256);
+		}
+		if std::arch::is_x86_feature_detected!("avx512f") {
+			out.push(InstrSet::Avx512);
+		}
+		out
+	}
+
+	fn elem_bytes(dtype: DType) -> usize {
+		match dtype {
+			DType::F32 => 4,
+			DType::F64 | DType::C32 => 8,
+			DType::C64 => 16,
+		}
+	}
+
+	/// Deterministic pseudo-random buffer of `len` elements of `dtype` in `[-1, 1)`.
+	fn values(dtype: DType, len: usize, seed: u64) -> Vec<u64> {
+		let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+		let mut next = || {
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			(x >> 11) as f64 / (1u64 << 52) as f64 - 1.0
+		};
+		let words = (len * elem_bytes(dtype)).div_ceil(8).max(1);
+		(0..words)
+			.map(|_| match dtype {
+				DType::F64 | DType::C64 => next().to_bits(),
+				DType::F32 | DType::C32 => (next() as f32).to_bits() as u64 | ((next() as f32).to_bits() as u64) << 32,
+			})
+			.collect()
+	}
+
+	fn run_gemm(dtype: DType, instr: InstrSet, m: usize, n: usize, k: usize, fork: Option<&dyn Fork>) -> Vec<u8> {
+		let lhs = values(dtype, m * k, 11);
+		let rhs = values(dtype, k * n, 23);
+		let alpha = values(dtype, 1, 37);
+		let mut dst = vec![0u64; (m * n * elem_bytes(dtype)).div_ceil(8).max(1)];
+		unsafe {
+			match fork {
+				Some(f) => gemm_with(
+					dtype,
+					IType::U64,
+					instr,
+					m,
+					n,
+					k,
+					dst.as_mut_ptr().cast(),
+					1,
+					m as isize,
+					core::ptr::null(),
+					core::ptr::null(),
+					DstKind::Full,
+					Accum::Replace,
+					lhs.as_ptr().cast(),
+					1,
+					m as isize,
+					false,
+					core::ptr::null(),
+					0,
+					rhs.as_ptr().cast(),
+					1,
+					k as isize,
+					false,
+					alpha.as_ptr().cast(),
+					f,
+				),
+				None => gemm(
+					dtype,
+					IType::U64,
+					instr,
+					m,
+					n,
+					k,
+					dst.as_mut_ptr().cast(),
+					1,
+					m as isize,
+					core::ptr::null(),
+					core::ptr::null(),
+					DstKind::Full,
+					Accum::Replace,
+					lhs.as_ptr().cast(),
+					1,
+					m as isize,
+					false,
+					core::ptr::null(),
+					0,
+					rhs.as_ptr().cast(),
+					1,
+					k as isize,
+					false,
+					alpha.as_ptr().cast(),
+					1,
+				),
+			}
+		}
+		let nbytes = m * n * elem_bytes(dtype);
+		unsafe { core::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), nbytes) }.to_vec()
+	}
+
+	/// `MilliPar`'s `tall` branch must be reachable for a full L3 row-panel handed down by
+	/// `gemm_impl` (`row_chunk = l3 / 16 * 16`), and stay false for square, wide, or below-L3
+	/// blocks.
+	#[test]
+	fn tall_branch_is_reachable_for_tall_block() {
+		let host_l3 = CACHE_INFO[2].cache_bytes;
+		// Test the host L3 plus fixed L3 sizes covering both `l3 % 16 == 0` and `l3 % 16 != 0`
+		// (e.g. 32 MiB at f = 3 gives l3 = 21_845, row_chunk = 21_840; 52_848_208 B at f = 8
+		// gives l3 = 12_902, row_chunk = 12_896).
+		for l3_bytes in [host_l3, 36 * 1024 * 1024, 32 * 1024 * 1024, 52_848_208] {
+			for &(depth, expected_f) in &[(64usize, 1usize), (192, 3), (320, 5), (512, 8)] {
+				let sizeof = 8; // f64
+				let mr = 12;
+				let nr = 4;
+				let n_threads = 4;
+				let l3_rows = l3_bytes / sizeof / 64 / expected_f;
+				let block_rows = l3_rows / 16 * 16;
+
+				// A tall block of the exact height `gemm_impl` hands to `MilliPar::call`.
+				let tall = milli_par_tiling(block_rows, 32, depth, mr, nr, sizeof, n_threads, l3_bytes);
+				assert!(tall.tall, "expected tall=true for l3_bytes={l3_bytes}, depth={depth}, block_rows={block_rows}");
+				assert!(!tall.wide);
+				assert_eq!(tall.mf, 16 / expected_f);
+				assert_eq!(tall.nf, 32 / nr);
+
+				// Same height, square shape (`nrows < 3 * ncols / 2`): tall must stay false.
+				let square = milli_par_tiling(block_rows, block_rows, depth, mr, nr, sizeof, n_threads, l3_bytes);
+				assert!(!square.tall, "square full-L3 block must not trigger tall");
+				assert!(!square.wide);
+
+				// Same height, just below the 3/2 aspect ratio boundary: tall must stay false.
+				let ncols_too_wide = (2 * block_rows) / 3 + 2;
+				let not_tall_enough = milli_par_tiling(block_rows, ncols_too_wide, depth, mr, nr, sizeof, n_threads, l3_bytes);
+				assert!(!not_tall_enough.tall);
+
+				// Tall aspect ratio, one row short of the L3 block threshold: tall must stay false.
+				let short_tall = milli_par_tiling(block_rows - 1, 32, depth, mr, nr, sizeof, n_threads, l3_bytes);
+				assert!(!short_tall.tall);
+
+				// Wide block: wide=true, tall=false, mf=2.
+				let wide = milli_par_tiling(64, 128, depth, mr, nr, sizeof, n_threads, l3_bytes);
+				assert!(!wide.tall);
+				assert!(wide.wide);
+				assert_eq!(wide.mf, 2);
+				assert_eq!(wide.nf, 32 / nr);
+			}
+		}
+	}
+
+	/// A tall product that reaches `MilliPar::call` with `tall == true` must match serial `gemm`
+	/// bitwise.
+	#[test]
+	fn tall_block_parallel_matches_serial_bitwise() {
+		let instrs = instr_sets();
+		if instrs.is_empty() {
+			return;
+		}
+		let l3_bytes = CACHE_INFO[2].cache_bytes;
+		let depth = 512usize;
+		let sizeof = elem_bytes(DType::F64);
+		let block_rows = (l3_bytes / sizeof / 64 / 8) / 16 * 16;
+		let ncols = 16usize;
+
+		let tiling = milli_par_tiling(block_rows, ncols, depth, 12, 4, sizeof, 2, l3_bytes);
+		assert!(tiling.tall, "test shape must reach the tall branch");
+		assert_eq!(tiling.mf, 2);
+
+		for instr in instrs {
+			let serial = run_gemm(DType::F64, instr, block_rows, ncols, depth, None);
+			let parallel = run_gemm(DType::F64, instr, block_rows, ncols, depth, Some(&ScopeFork(2)));
+			assert_eq!(parallel, serial, "{instr:?} tall {block_rows}x{ncols}x{depth} differed from serial");
+		}
+	}
+
+	/// For shapes where `tall` stays false, parallel `gemm_with` must remain bitwise identical to
+	/// serial `gemm`.
+	#[test]
+	fn non_tall_shapes_bitwise_unchanged_against_serial() {
+		let instrs = instr_sets();
+		if instrs.is_empty() {
+			return;
+		}
+		let l3_bytes = CACHE_INFO[2].cache_bytes;
+		let shapes = [
+			(64usize, 64usize, 64usize),
+			(128, 96, 192),
+			(96, 200, 130),
+			(257, 40, 300),
+			(120, 120, 513),
+		];
+		for instr in instrs {
+			for dtype in [DType::F64, DType::F32, DType::C32, DType::C64] {
+				let sizeof = elem_bytes(dtype);
+				let (mr, nr) = match (instr, dtype) {
+					(InstrSet::Avx256, DType::F32) => (24, 4),
+					(InstrSet::Avx256, DType::F64) => (12, 4),
+					(InstrSet::Avx256, DType::C32) => (12, 4),
+					(InstrSet::Avx256, DType::C64) => (6, 4),
+					(InstrSet::Avx512, DType::F32) => (96, 4),
+					(InstrSet::Avx512, DType::F64) => (48, 4),
+					(InstrSet::Avx512, DType::C32) => (48, 4),
+					(InstrSet::Avx512, DType::C64) => (24, 4),
+				};
+				for &(m, n, k) in &shapes {
+					let kc = Ord::min(k, DEPTH_BLOCK);
+					assert!(
+						!milli_par_tiling(m, n, kc, mr, nr, sizeof, 4, l3_bytes).tall,
+						"{dtype:?} {m}x{n}x{k} unexpectedly hit tall",
+					);
+					let serial = run_gemm(dtype, instr, m, n, k, None);
+					for width in [2, 4] {
+						let parallel = run_gemm(dtype, instr, m, n, k, Some(&ScopeFork(width)));
+						assert_eq!(
+							parallel, serial,
+							"{instr:?} {dtype:?} {m}x{n}x{k} width={width} differed from serial",
+						);
+					}
+				}
+			}
 		}
 	}
 }
