@@ -57,6 +57,8 @@ jobs:
         run: |
           cargo test --profile ci --lib packed_avx2
           cargo test --profile ci --test avx256_f64_depth
+      - name: Parallel tall threshold and non-tall bitwise agreement (#42)
+        run: cargo test --profile ci --lib tests_milli_par_tiling -- --nocapture
       - name: The mixed-instruction GEMM test runs its AVX256 arm
         # This test SIGILLed on AVX2-only hosts before the feature gate; running it on
         # every push is the regression guard for #16. Release keeps the scalar reference
