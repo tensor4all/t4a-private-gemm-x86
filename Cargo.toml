@@ -1,12 +1,16 @@
 [package]
 name = "t4a-private-gemm-x86"
-version = "0.1.32"
+version = "0.1.33"
 edition = "2021"
 authors = ["sarah quiñones <sarah@veganb.tw>"]
 description = "x86-64 matmul impl (tensor4all fork of private-gemm-x86; adds the masked-store offset clamp, a triangular-destination regression test and the diagonal reversal for negative depth strides)"
 repository = "https://github.com/tensor4all/t4a-private-gemm-x86"
 license = "MIT"
 rust-version = "1.84.0"
+
+# crate_publish reads this target and passes --target to cargo publish (the crate is x86-64 only and the publish host is aarch64).
+[package.metadata.release]
+target = "x86_64-unknown-linux-gnu"
 
 [lib]
 name = "private_gemm_x86"   # unchanged: callers keep `use private_gemm_x86::*`
