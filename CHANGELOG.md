@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.1.33] - 2026-12-16
+
+- Republish of the 0.1.32 content (#42, #43, #40) with `[package.metadata.release] target = "x86_64-unknown-linux-gnu"`, so the crates.io archive is built for x86-64 (0.1.32 never reached crates.io).
+
 ## [0.1.32] - 2026-12-15
 
 - #42: Fixed `MilliPar`'s tall-and-skinny block decision by comparing rows with an L3 threshold expressed in rows rather than bytes.
