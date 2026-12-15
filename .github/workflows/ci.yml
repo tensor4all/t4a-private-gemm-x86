@@ -37,6 +37,10 @@ jobs:
         # runner lacks is skipped with a line on stdout. Release: the 96 MiB shapes took 48 min
         # unoptimised.
         run: cargo test --release --test with_stack -- --nocapture --test-threads=1
+      - name: Parallel caller-supplied packing slabs and per-L3-domain isolation (#37)
+        run: |
+          cargo test --profile ci --test packing_domains -- --nocapture
+          cargo test --profile ci --test packing_alloc -- --nocapture --test-threads=1
       - name: A window of a product rounds as the whole product (#24)
         # Both instruction sets the runner has, with a skip line for each it lacks: the f64
         # AVX-512 kernel choice (`nrows > 48`) runs only on an AVX-512 runner.
