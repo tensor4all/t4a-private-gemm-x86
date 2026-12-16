@@ -3316,6 +3316,122 @@ pub fn gemm_stack_bytes(dtype: DType, instr: InstrSet, nrows: usize, ncols: usiz
 	}
 }
 
+/// Single-threaded `(lhs_pages, rhs_pages)` upper bound for every orientation-`(m, n, depth)`
+/// product with `m <= a`, `n <= b`, `depth <= k` (all three non-zero): each term bounds one
+/// branch of [`pack_pages_for_orientation`] with `parallel == false`, is non-decreasing in
+/// `a`, `b` and `k`, and the number of steps does not depend on the shape (at most eight depth
+/// classes, two kernel geometries).
+fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: usize, k: usize) -> (usize, usize) {
+	let (sizeof, _) = dtype_layout(dtype);
+	let cache = *cache::CACHE_INFO;
+	let l1 = cache[0].cache_bytes / sizeof;
+	let l2 = cache[1].cache_bytes / sizeof;
+	let l3 = cache[2].cache_bytes / sizeof;
+
+	let mut lhs_bytes = 0usize;
+	let mut rhs_bytes = 0usize;
+
+	// Generic driver. Every depth block `kc` of a product of depth `<= k` is at most
+	// `kc_max = min(k, DEPTH_BLOCK)`, and the blocking depends on `kc` only through
+	// `f = ceil(kc / 64)`; inside one class `f`, the extent grows with `kc`, so its largest
+	// member `min(kc_max, 64 f)` bounds the class.
+	//
+	// Rows: the outermost level has a zero packed stride, so `packed_extent_bytes` covers
+	// `min(m, row_chunk[0])` rows, rounded up to `mr` (every chunk is a multiple of the next,
+	// down to `mr`, and `simd_len` divides `mr`). `row_chunk[0]` is `m` itself up to `l3_r / 2`
+	// rows and otherwise at most `max(l3_r / 2 rounded up to row_chunk[1], 2 row_chunk[1])`,
+	// where `row_chunk[1]` does not depend on `m`. The small column-major path packs `m < l2_r`
+	// rows rounded up to `simd_len`. The packed rhs is the same with columns, and exists only
+	// for a tall product (`m >= l3_r` and `3 n <= 2 m`).
+	let kc_max = k.min(DEPTH_BLOCK);
+	// Avx512 f64 switches geometry at 48 rows; both are covered.
+	let geometries = [kernel_geometry(instr, dtype, 0), kernel_geometry(instr, dtype, usize::MAX)];
+	for f in 1..=kc_max.div_ceil(64) {
+		let kc = kc_max.min(64 * f);
+		let l2_r = l2 / 64 / f;
+		let l3_r = l3 / 64 / f;
+		for &(mr, nr, _) in &geometries {
+			let (row_chunk, col_chunk, _, _) = plan_chunks(1, 1, kc, sizeof, mr, nr, l2_r, l3_r, false);
+			let cap = |c1: usize| (l3_r / 2).max(c1.saturating_mul(2)).max((l3_r / 2).next_multiple_of(c1));
+			let rows = a.min(cap(row_chunk[1]).max(l2_r)).next_multiple_of(mr);
+			lhs_bytes = lhs_bytes.max(rows.saturating_mul(kc).saturating_mul(sizeof));
+			if a >= l3_r {
+				let cols = b.min(2 * a / 3).min(cap(col_chunk[1])).next_multiple_of(nr);
+				rhs_bytes = rhs_bytes.max(cols.saturating_mul(kc).saturating_mul(sizeof));
+			}
+		}
+	}
+
+	// Single-threaded AVX2 packed drivers. Their gate (`m >= 32`, `n >= 24`, `depth >= 32`,
+	// `m n depth` above the floor) only gets easier to pass as the shape grows, so it is tested
+	// at `(a, b, k)`; their sizes are bounded from above by shape-free or growing terms.
+	if instr == InstrSet::Avx256 && a >= 32 && b >= 24 && k >= 32 {
+		let (cap_lhs, cap_rhs) = pack_pages_l3_cap(sizeof, kernel_geometry(instr, dtype, a).1);
+		let cap_lhs_bytes = cap_lhs * size_of::<Page>();
+		let cap_rhs_bytes = cap_rhs * size_of::<Page>();
+		let mnk = a.saturating_mul(b).saturating_mul(k);
+		// (MR, l1 divisor, floor factor) of packed_avx2{,_f32}::multiply.
+		let driver = match dtype {
+			DType::F64 => Some((8usize, 14usize, packed_avx2::floor_factor())),
+			DType::F32 => Some((16, 22, packed_avx2_f32::floor_factor())),
+			_ => None,
+		};
+		if let Some((mr_a, l1_div, floor)) = driver {
+			if mnk > l2.saturating_mul(floor) {
+				// `kc_a = min(KA, depth)`, `mc_a kc_a <= l2 / 2`; the row-pitch partials exist
+				// only when the depth block exceeds `kc_a`, i.e. for `depth > KA`.
+				let ka = (l1 / l1_div * 2 / 3 / 16 * 16).max(16);
+				let split = k.min(DEPTH_BLOCK) > ka.min(k);
+				let a_elems = (l2 / 2)
+					.saturating_add(if split { a.next_multiple_of(mr_a).saturating_mul(b.next_multiple_of(6)) } else { 0 });
+				let b_elems = b.next_multiple_of(6).saturating_mul(ka.min(k));
+				lhs_bytes = lhs_bytes.max(a_elems.saturating_mul(sizeof).min(cap_lhs_bytes));
+				rhs_bytes = rhs_bytes.max(b_elems.saturating_mul(sizeof).min(cap_rhs_bytes));
+
+				if dtype == DType::F64 {
+					// packed_avx2::stream_rhs::multiply: `2 block_rows d_s <= 2 max(room, 8 d_s)`
+					// with `d_s = min(depth, DEPTH_BLOCK)`.
+					let d_s = k.min(DEPTH_BLOCK);
+					let ways = cache[1].associativity;
+					let ways_room = if ways >= 4 { l2 / ways } else { 0 };
+					let room = (l2 / 2).saturating_sub(ways_room);
+					let s_a_elems = 2 * room.max(8 * d_s);
+					lhs_bytes = lhs_bytes.max(s_a_elems.saturating_mul(sizeof).min(cap_lhs_bytes));
+					rhs_bytes = rhs_bytes.max((2 * d_s * sizeof).min(cap_rhs_bytes));
+				}
+			}
+		}
+	}
+
+	(lhs_bytes.div_ceil(size_of::<Page>()), rhs_bytes.div_ceil(size_of::<Page>()))
+}
+
+/// An upper bound on [`gemm_stack_bytes`] over every product of at most
+/// `nrows x ncols x depth`, for callers that size one stack for many products
+/// (t4a-private-gemm-x86#47).
+///
+/// [`gemm_stack_bytes`] is exact and is not monotone in the shape (a larger product can ask for
+/// less, for example when its depth leaves the AVX2 streaming driver's range or its blocking
+/// switches). This bound is:
+/// - at least `gemm_stack_bytes(dtype, instr, m, n, k)` for every `m <= nrows`, `n <= ncols`,
+///   `k <= depth`, so a stack of this length serves [`gemm_with_stack`] for all of them;
+/// - non-decreasing in each of `nrows`, `ncols` and `depth`;
+/// - computed in a number of steps that does not depend on the shape, from the same cache sizes
+///   and CPU checks as [`gemm_stack_bytes`], so it is valid on the host that runs the product.
+///
+/// Small shapes stay small (each packed operand is bounded by the rows or columns it can
+/// hold); large shapes are bounded by the L3-derived blocking. Returns `0` when any argument
+/// is `0`.
+pub fn gemm_stack_bound(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize) -> usize {
+	if nrows == 0 || ncols == 0 || depth == 0 {
+		return 0;
+	}
+	let (l1, r1) = pack_pages_bound_for_orientation(dtype, instr, nrows, ncols, depth);
+	let (l2, r2) = pack_pages_bound_for_orientation(dtype, instr, ncols, nrows, depth);
+	let pages = (l1 + r1).max(l2 + r2);
+	pages * size_of::<Page>() + (align_of::<Page>() - 1)
+}
+
 /// Bytes of caller-supplied packing storage each [`PackDomain`] needs in [`gemm_with_packing`]
 /// for a `nrows x ncols` product of depth `depth` of `dtype` with `instr`.
 ///
