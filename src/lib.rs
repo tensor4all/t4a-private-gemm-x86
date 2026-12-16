@@ -2171,6 +2171,48 @@ pub unsafe fn gemm_team(
 		);
 	}
 
+	// Zero depth: `gemm_team_scratch` asks for no storage and the product packs nothing, so it
+	// runs inline on the calling thread with no packing pages (writing `Replace` as
+	// `gemm_with_scratch` does at depth 0), without carving a domain header out of the storage.
+	if depth == 0 {
+		// SAFETY: Caller upholds the `gemm_with` safety contract; the empty stack holds the zero
+		// packing pages a zero-depth product needs.
+		unsafe {
+			gemm_impl(
+				dtype,
+				itype,
+				instr,
+				nrows,
+				ncols,
+				depth,
+				dst,
+				dst_rs,
+				dst_cs,
+				dst_row_idx,
+				dst_col_idx,
+				dst_kind,
+				beta,
+				lhs,
+				lhs_rs,
+				lhs_cs,
+				conj_lhs,
+				real_diag,
+				diag_stride,
+				rhs,
+				rhs_rs,
+				rhs_cs,
+				conj_rhs,
+				alpha,
+				1,
+				None,
+				None,
+				Some(&mut []),
+				None,
+			)
+		}
+		return;
+	}
+
 	// SAFETY: Caller upholds the `gemm_with` safety contract and distinct ranks; `domains` and
 	// `per_domain` have been checked above (member counts are checked before any write).
 	unsafe {

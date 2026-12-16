@@ -618,3 +618,101 @@ fn malformed_maps_and_short_storage_panic_before_writing() {
 	// short storage
 	expect_panic_before_write(vec![s(0, 0, 1), s(1, 0, 1)], 2, true, 2);
 }
+
+/// An 8x8x0 f64 `Replace` product: `gemm_team_scratch` asks for no storage, and `gemm_team` on
+/// that empty storage writes `dst` exactly as the depth-0 `gemm_with_scratch` call does, for a
+/// team of width 4 and the inline width-1 path, instead of panicking on the domain header.
+#[test]
+fn zero_depth_replace_matches_gemm_with_scratch_bit_for_bit() {
+	const M: usize = 8;
+	const N: usize = 8;
+	let start: Vec<f64> = (0..M * N).map(|i| i as f64 + 1.0).collect();
+	let lhs = [0.0f64; 1];
+	let rhs = [0.0f64; 1];
+	let alpha = [2.0f64];
+	for instr in instrs() {
+		let req = gemm_team_scratch(DType::F64, instr, M, N, 0, 0);
+		assert_eq!(req, TeamScratch::EMPTY, "{instr:?}");
+
+		let mut want = start.clone();
+		let mut scratch = vec![0u8; MilliScratch::required(M, N)];
+		// SAFETY: `want` is an M x N column-major f64 matrix; depth 0 reads no operand.
+		unsafe {
+			gemm_with_scratch(
+				DType::F64,
+				IType::U64,
+				instr,
+				M,
+				N,
+				0,
+				want.as_mut_ptr().cast(),
+				1,
+				M as isize,
+				std::ptr::null(),
+				std::ptr::null(),
+				DstKind::Full,
+				Accum::Replace,
+				lhs.as_ptr().cast(),
+				1,
+				M as isize,
+				false,
+				std::ptr::null(),
+				0,
+				rhs.as_ptr().cast(),
+				1,
+				0,
+				false,
+				alpha.as_ptr().cast(),
+				&SeqFork(4),
+				MilliScratch::new(&mut scratch),
+			);
+		}
+		assert!(want.iter().all(|&x| x.to_bits() == 0), "{instr:?}: depth-0 Replace writes +0.0");
+
+		for (width, map) in [(4usize, &[0usize, 0, 0, 0][..]), (1, &[0][..])] {
+			let mut got = start.clone();
+			let mut store = Guarded::new(req.per_domain, 0xD0);
+			let slots = slots(map);
+			{
+				let mut per_domain: Vec<&mut [MaybeUninit<u8>]> = vec![store.payload()];
+				// SAFETY: `got` is an M x N column-major f64 matrix; depth 0 reads no operand;
+				// `slots` is a valid one-domain map.
+				unsafe {
+					gemm_team(
+						DType::F64,
+						IType::U64,
+						instr,
+						M,
+						N,
+						0,
+						got.as_mut_ptr().cast(),
+						1,
+						M as isize,
+						std::ptr::null(),
+						std::ptr::null(),
+						DstKind::Full,
+						Accum::Replace,
+						lhs.as_ptr().cast(),
+						1,
+						M as isize,
+						false,
+						std::ptr::null(),
+						0,
+						rhs.as_ptr().cast(),
+						1,
+						0,
+						false,
+						alpha.as_ptr().cast(),
+						&SeqFork(width),
+						&slots,
+						&mut per_domain,
+					);
+				}
+			}
+			store.check(&format!("{instr:?} width {width}"));
+			let got_bits: Vec<u64> = got.iter().map(|x| x.to_bits()).collect();
+			let want_bits: Vec<u64> = want.iter().map(|x| x.to_bits()).collect();
+			assert_eq!(got_bits, want_bits, "{instr:?} width {width}");
+		}
+	}
+}
