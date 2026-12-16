@@ -349,7 +349,7 @@ fn linux_numa_place(storage: &mut AlignedMem, pages: usize, fork: &dyn Fork) {
 			while page < end_page {
 				let stripe = page / stripe_pages;
 				let stripe_end = ((stripe + 1) * stripe_pages).min(end_page);
-				if stripe % n_nodes == idx {
+				if numa_stripe_node(stripe, nodes) == node {
 					for p in page..stripe_end {
 						// SAFETY: `p * 4096 < bytes`, and the buffer is allocated for `pages` pages
 						// and not concurrently read or written during this fork run.
@@ -372,17 +372,18 @@ fn linux_numa_place(storage: &mut AlignedMem, pages: usize, fork: &dyn Fork) {
 		moved_ok &= move_pages_by_stripe(ptr, prev_placed, nodes);
 	}
 
-	// Bind the current range to the fork's nodes and pull back any page that was moved outside
-	// them (for example by an earlier wide fork or by an external `move_pages`). Pages already in
-	// the mask keep their striped placement. Best effort: a failure leaves the pages where they
-	// are (the next product retries).
-	// SAFETY: `ptr`/`bytes` are a live page-aligned allocation range; `mask` has 1024 node bits
+	// Bind the entire tracked range, even when this product uses only a prefix. Otherwise a
+	// node-set change leaves the unused tail under its old policy. MPOL_MF_MOVE asks the kernel
+	// to migrate pages outside the mask. The next product attempts the bind again regardless
+	// of the result; an external move_pages can still move pages after this call.
+	let placed_bytes = prev_placed.max(bytes);
+	// SAFETY: `ptr`/`placed_bytes` are a live page-aligned allocation range; `mask` has 1024 node bits
 	// and `mbind_maxnode(max_node)` accounts for the syscall's maxnode convention.
 	unsafe {
 		libc::syscall(
 			libc::SYS_mbind,
 			ptr as *mut libc::c_void,
-			bytes as libc::c_ulong,
+			placed_bytes as libc::c_ulong,
 			libc::MPOL_BIND as libc::c_ulong,
 			mask.as_ptr(),
 			mbind_maxnode(max_node) as libc::c_ulong,
@@ -391,7 +392,7 @@ fn linux_numa_place(storage: &mut AlignedMem, pages: usize, fork: &dyn Fork) {
 	}
 	storage.numa_bound = true;
 
-	storage.placed_bytes = prev_placed.max(bytes);
+	storage.placed_bytes = placed_bytes;
 	storage.mask = mask;
 	// If migration failed, leave the mask invalid so the next product retries it.
 	storage.mask_valid = moved_ok;
@@ -2658,9 +2659,9 @@ pub unsafe fn gemm_with_scratch(
 ///   (counted from the start of the buffer) belongs to `nodes[s % nodes.len()]`. The full list
 ///   therefore determines every stripe deterministically.
 /// * The range is bound to the fork's nodes with `mbind(MPOL_BIND | MPOL_MF_MOVE)` on every
-///   product, which keeps its pages within those nodes (bringing them back if another fork or an
-///   external `move_pages` moved them out) and prevents automatic NUMA balancing from migrating
-///   them to another socket (#13). When the fork's node set changes, or when the pages were
+///   product. This requests migration of pages outside the mask and prevents automatic NUMA
+///   balancing on the bound range; it does not prevent a later external `move_pages` from
+///   moving pages outside the mask (#13). When the fork's node set changes, or when the pages were
 ///   already resident from an unplaced use of the buffer, `move_pages` puts each page on its
 ///   stripe's node.
 /// * The kernel calls are best effort: if `getcpu` cannot report every participant's node, if a
@@ -6312,6 +6313,12 @@ mod tests_numa_placement {
 		for stripe in 0..8 {
 			assert_eq!(numa_stripe_node(stripe, &[3]), 3);
 		}
+	}
+
+	#[test]
+	fn striped_home_choice_uses_sparse_node_ids() {
+		let nodes = [2, 7, 64];
+		assert_eq!(core::array::from_fn(|s| numa_stripe_node(s, &nodes)), [2, 7, 64, 2, 7, 64, 2]);
 	}
 
 	/// Node bits are collected in ascending id order regardless of the order members report them.
