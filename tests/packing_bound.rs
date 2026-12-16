@@ -4,9 +4,9 @@
 //!
 //! On the same kind of grid as `tests/stack_bound.rs`, for all 4 dtypes and both instruction sets
 //! (size queries only, so an instruction set the host lacks is still checked):
-//! - the bound at a grid point is at least the exact query at every grid point below it in all
-//!   three dimensions (a 3-D running maximum);
-//! - the bound never decreases along any of the three dimensions.
+//! - the public query never decreases along any of the three dimensions, and a stack sized by the
+//!   larger shape serves every smaller shape (`gemm_with_stack` / `gemm_team` run-through tests);
+//! - the exact-oracle dominance check lives in the crate unit test `monotone_queries_cover_exact_pages_on_grid`.
 //!
 //! It is a sample, not a proof; the argument is in the comments of
 //! `pack_pages_par_bound_for_orientation` and `pack_pages_bound_for_orientation`.
@@ -78,7 +78,7 @@ fn check_grid(name: &str, exact: Query, bound: Query) {
 						bounds[at(i, j, l)] = b;
 						assert!(
 							b >= r,
-							"{name} {dtype:?} {instr:?} {m}x{n}x{k}: bound {b} < max exact {r} over smaller shapes"
+							"{name} {dtype:?} {instr:?} {m}x{n}x{k}: query {b} < max query {r} over smaller shapes"
 						);
 						let ratio = b as f64 / r as f64;
 						if ratio > worst.0 {
@@ -88,7 +88,7 @@ fn check_grid(name: &str, exact: Query, bound: Query) {
 				}
 			}
 			println!(
-				"{name} {dtype:?} {instr:?}: grid {nm}x{nm}x{nk}, largest bound / running-max ratio {:.2} at {:?}",
+				"{name} {dtype:?} {instr:?}: grid {nm}x{nm}x{nk}, largest query / running-max ratio {:.2} at {:?}",
 				worst.0, worst.1
 			);
 		}
@@ -96,12 +96,12 @@ fn check_grid(name: &str, exact: Query, bound: Query) {
 }
 
 #[test]
-fn packing_bound_covers_every_smaller_grid_shape_and_never_decreases() {
+fn packing_monotone_queries_cover_smaller_grid_shape_and_never_decrease() {
 	check_grid("gemm_packing_bound", gemm_packing_bytes, gemm_packing_bound);
 }
 
 #[test]
-fn team_scratch_bound_covers_every_smaller_grid_shape_and_never_decreases() {
+fn team_scratch_monotone_queries_cover_smaller_grid_shape_and_never_decrease() {
 	check_grid(
 		"gemm_team_scratch_bound",
 		|d, i, m, n, k| gemm_team_scratch(d, i, m, n, k, 0).per_domain,

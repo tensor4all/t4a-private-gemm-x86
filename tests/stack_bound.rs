@@ -51,7 +51,7 @@ fn depths() -> Vec<usize> {
 }
 
 #[test]
-fn bound_covers_every_smaller_grid_shape_and_never_decreases() {
+fn monotone_queries_cover_smaller_grid_shape_and_never_decrease() {
 	let ms = dims();
 	let ks = depths();
 	let (nm, nk) = (ms.len(), ks.len());
@@ -79,7 +79,7 @@ fn bound_covers_every_smaller_grid_shape_and_never_decreases() {
 						let b = gemm_stack_bound(dtype, instr, ms[i], ms[j], ks[l]);
 						assert!(
 							b >= r,
-							"{dtype:?} {instr:?} {}x{}x{}: bound {b} < max exact {r} over smaller shapes",
+							"{dtype:?} {instr:?} {}x{}x{}: query {b} < max query {r} over smaller shapes",
 							ms[i],
 							ms[j],
 							ks[l]
@@ -122,7 +122,7 @@ fn bound_covers_every_smaller_grid_shape_and_never_decreases() {
 				}
 			}
 			println!(
-				"{dtype:?} {instr:?}: grid {nm}x{nm}x{nk}, largest bound / running-max ratio {:.2} at {:?}",
+				"{dtype:?} {instr:?}: grid {nm}x{nm}x{nk}, largest query / running-max ratio {:.2} at {:?}",
 				worst.0, worst.1
 			);
 		}
@@ -131,7 +131,7 @@ fn bound_covers_every_smaller_grid_shape_and_never_decreases() {
 
 #[test]
 fn bound_covers_the_non_monotone_pairs_of_issue_47() {
-	// (smaller, larger) shapes from #47, where the exact query of the larger is the smaller one.
+	// (smaller, larger) shapes from #47, where the old exact query of the larger was the smaller one.
 	let pairs: [((usize, usize, usize), (usize, usize, usize)); 4] = [
 		((64, 64, 513), (64, 64, 514)),
 		((100, 100, 257), (100, 100, 1023)),

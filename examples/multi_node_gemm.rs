@@ -11,10 +11,15 @@
 //! target/release/examples/multi_node_gemm per-node 1536 2048 4096
 //! ```
 //!
-//! Both invocations pin participant `j` to the `j`-th allowed CPU, so the only difference is the
-//! packing-slab placement. Each size is run once as a warm-up and then `REPS` times (default 3);
-//! the fastest timed run is reported. This is a measurement harness only; it makes no claim on a
-//! single-socket host.
+//! Both invocations pin participant `j` to the `j`-th allowed CPU and run the same pinned fork
+//! implementation, so thread start/join overhead inside `Fork::run` is included in both modes.
+//! `numactl --interleave=all` also interleaves every allocation in the shared process (operands
+//! and output as well as the packing slab), while the per-node process allocates operands on the
+//! calling node: this is the acceptance A/B, not a slab-only controlled experiment. The domains
+//! are the L3 `shared_cpu_list` groups across the allowed CPUs (one slab per L3 domain). Each
+//! size is run once as a warm-up and then `REPS` times (default 3); the fastest timed run is
+//! reported, and a deterministic sampled residual of the output is checked outside the timing.
+//! This is a measurement harness only; it makes no claim on a single-socket host.
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -66,11 +71,15 @@ mod linux {
 		cpus
 	}
 
-	fn node_cpus() -> Vec<Vec<usize>> {
-		let allowed = allowed_cpus();
+	fn node_cpus(allowed: &[usize]) -> Vec<Vec<usize>> {
 		let mut nodes: Vec<(usize, Vec<usize>)> = Vec::new();
-		for entry in fs::read_dir("/sys/devices/system/node").expect("read /sys/devices/system/node") {
-			let entry = entry.expect("node dir entry");
+		let Ok(entries) = fs::read_dir("/sys/devices/system/node") else {
+			return Vec::new();
+		};
+		for entry in entries {
+			let Ok(entry) = entry else {
+				continue;
+			};
 			let name = entry.file_name();
 			let Some(id) = name.to_str().and_then(|s| s.strip_prefix("node")).and_then(|s| s.parse::<usize>().ok()) else {
 				continue;
@@ -85,6 +94,52 @@ mod linux {
 		}
 		nodes.sort_unstable_by_key(|(id, _)| *id);
 		nodes.into_iter().map(|(_, cpus)| cpus).collect()
+	}
+
+	/// One domain per L3 cache (`cache/index3/shared_cpu_list`), restricted to allowed CPUs.
+	fn l3_domains() -> Vec<Vec<usize>> {
+		let allowed = allowed_cpus();
+		let mut domains: Vec<Vec<usize>> = Vec::new();
+		for &cpu in &allowed {
+			let path = format!("/sys/devices/system/cpu/cpu{cpu}/cache/index3/shared_cpu_list");
+			let Ok(list) = fs::read_to_string(path) else {
+				continue;
+			};
+			let mut cpus: Vec<usize> = parse_cpu_list(&list).into_iter().filter(|c| allowed.binary_search(c).is_ok()).collect();
+			cpus.sort_unstable();
+			cpus.dedup();
+			if !cpus.is_empty() && !domains.contains(&cpus) {
+				domains.push(cpus);
+			}
+		}
+		if domains.is_empty() {
+			domains = node_cpus(&allowed);
+		}
+		domains.sort_unstable_by_key(|cpus| cpus[0]);
+		domains
+	}
+
+	/// Deterministically check sampled output entries against a direct dot product (outside timing).
+	fn check_samples(n: usize, lhs: &[f64], rhs: &[f64], dst: &[f64], label: &str) {
+		let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+		let tol = 1e-9 * (n as f64).sqrt();
+		for _ in 0..8 {
+			seed ^= seed << 13;
+			seed ^= seed >> 7;
+			seed ^= seed << 17;
+			let i = (seed as usize) % n;
+			let j = ((seed >> 32) as usize) % n;
+			let mut want = 0.0f64;
+			for p in 0..n {
+				want += lhs[i + p * n] * rhs[p + j * n];
+			}
+			let got = dst[i + j * n];
+			assert!(
+				got.is_finite() && (got - want).abs() <= tol * (1.0 + want.abs()),
+				"{label}: dst[{i},{j}] = {got}, expected {want} +/- {}",
+				tol * (1.0 + want.abs())
+			);
+		}
 	}
 
 	fn pin_to(cpu: usize) {
@@ -246,15 +301,15 @@ mod linux {
 		};
 		let reps: usize = std::env::var("REPS").ok().and_then(|s| s.parse().ok()).unwrap_or(3);
 
-		let nodes = node_cpus();
+		let domains = l3_domains();
 		let mut slots = Vec::new();
 		let mut cpus = Vec::new();
-		for (domain, node) in nodes.iter().enumerate() {
-			for (rank, &cpu) in node.iter().enumerate() {
+		for (domain, domain_cpus) in domains.iter().enumerate() {
+			for (rank, &cpu) in domain_cpus.iter().enumerate() {
 				slots.push(DomainSlot {
 					domain,
 					rank,
-					width: node.len(),
+					width: domain_cpus.len(),
 				});
 				cpus.push(cpu);
 			}
@@ -264,16 +319,16 @@ mod linux {
 		let max_n = *sizes.iter().max().expect("at least one size");
 		let per_domain = gemm_team_scratch_bound(DType::F64, instr, max_n, max_n, max_n, 0).per_domain;
 		println!(
-			"mode={mode} instr={instr:?} width={} nodes={} cpus={:?} per_domain={per_domain}",
+			"mode={mode} instr={instr:?} width={} l3_domains={} cpus={:?} per_domain={per_domain}",
 			fork.width(),
-			nodes.len(),
-			nodes
+			domains.len(),
+			domains
 		);
-		if nodes.len() < 2 {
-			println!("note: fewer than two NUMA nodes; this run is not a multi-node measurement");
+		if domains.len() < 2 {
+			println!("note: fewer than two L3/NUMA domains; this run is not a multi-node measurement");
 		}
 
-		let mut domain_storage: Vec<Vec<MaybeUninit<u8>>> = (0..nodes.len().max(1))
+		let mut domain_storage: Vec<Vec<MaybeUninit<u8>>> = (0..domains.len().max(1))
 			.map(|_| (0..per_domain).map(|_| MaybeUninit::uninit()).collect())
 			.collect();
 		let mut scratch = vec![0u8; MilliScratch::required(max_n, max_n)];
@@ -307,6 +362,8 @@ mod linux {
 					std::process::exit(2);
 				},
 			};
+			// Check the output after timing, so correctness does not perturb the measurement.
+			check_samples(n, &lhs, &rhs, &dst, &format!("{mode} n={n}"));
 			println!(
 				"n={n} best={:.6}s gflops={:.1}",
 				timed.as_secs_f64(),

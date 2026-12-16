@@ -2078,21 +2078,11 @@ pub fn gemm_team_scratch(dtype: DType, instr: InstrSet, nrows: usize, ncols: usi
 /// `nrows x ncols x depth`, non-decreasing in each argument: `per_domain` is the domain header
 /// of the largest shape plus [`gemm_packing_bound`], and `per_member` is `0`. A caller that
 /// sizes each domain's storage once for many products (t4a-private-gemm-x86#37) can use it in
-/// place of [`gemm_team_scratch`]. `max_domain_width` does not change the result. Returns
-/// [`TeamScratch::EMPTY`] when any of `nrows`, `ncols`, `depth` is `0`.
+/// place of [`gemm_team_scratch`]. It is the same query as [`gemm_team_scratch`].
+/// `max_domain_width` does not change the result. Returns [`TeamScratch::EMPTY`] when any of
+/// `nrows`, `ncols`, `depth` is `0`.
 pub fn gemm_team_scratch_bound(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize, max_domain_width: usize) -> TeamScratch {
-	let _ = max_domain_width;
-	let packing = gemm_packing_bound(dtype, instr, nrows, ncols, depth);
-	if packing == 0 {
-		return TeamScratch::EMPTY;
-	}
-	TeamScratch {
-		per_domain: (CACHE_LINE_BYTES - 1)
-			.saturating_add(TEAM_COUNTER_BYTES)
-			.saturating_add(nrows.saturating_add(ncols))
-			.saturating_add(packing),
-		per_member: 0,
-	}
+	gemm_team_scratch(dtype, instr, nrows, ncols, depth, max_domain_width)
 }
 
 /// Team-driven parallel GEMM on caller storage (t4a-private-gemm-x86#37, #12, #13; NUMA
@@ -6175,6 +6165,57 @@ mod packing_storage_tests {
 				assert!(gemm_stack_bytes(dtype, instr, 65, 64, 64) >= s64);
 				assert!(gemm_stack_bytes(dtype, instr, 64, 65, 64) >= s64);
 				assert!(gemm_stack_bytes(dtype, instr, 64, 64, 65) >= s64);
+			}
+		}
+	}
+
+	/// The public monotone queries are at least the exact page requirement of every smaller shape
+	/// on a grid (the exact internal query is the oracle), and never decrease along any axis.
+	#[test]
+	fn monotone_queries_cover_exact_pages_on_grid() {
+		let dims = [1, 2, 7, 23, 24, 31, 32, 33, 47, 48, 49, 64, 65, 96, 128, 200, 257, 512, 513, 514, 1024, 2049, 4096];
+		let depths = [1, 2, 16, 32, 33, 64, 65, 255, 257, 511, 512, 513, 514, 1023, 1024];
+		for instr in [InstrSet::Avx256, InstrSet::Avx512] {
+			for dtype in [DType::F32, DType::F64, DType::C32, DType::C64] {
+				let pad = align_of::<Page>() - 1;
+				let mut prev_m = vec![0usize; dims.len() * dims.len() * depths.len()];
+				let mut prev_p = vec![0usize; dims.len() * dims.len() * depths.len()];
+				let at = |i: usize, j: usize, l: usize| (i * dims.len() + j) * depths.len() + l;
+				for (i, &m) in dims.iter().enumerate() {
+					for (j, &n) in dims.iter().enumerate() {
+						for (l, &k) in depths.iter().enumerate() {
+							let (l1, r1) = pack_pages_for_orientation(dtype, instr, m, n, k, false);
+							let (l2, r2) = pack_pages_for_orientation(dtype, instr, n, m, k, false);
+							let exact_stack = (l1 + r1).max(l2 + r2) * size_of::<Page>() + pad;
+							let mut exact_pack_pages = 0usize;
+							for parallel in [false, true] {
+								let (a, b) = pack_pages_for_orientation(dtype, instr, m, n, k, parallel);
+								let (c, d) = pack_pages_for_orientation(dtype, instr, n, m, k, parallel);
+								exact_pack_pages = exact_pack_pages.max(a + b).max(c + d);
+							}
+							let exact_pack = exact_pack_pages * size_of::<Page>() + pad;
+							let stack = gemm_stack_bytes(dtype, instr, m, n, k);
+							let pack = gemm_packing_bytes(dtype, instr, m, n, k);
+							assert!(stack >= exact_stack, "{dtype:?} {instr:?} {m}x{n}x{k}: stack {stack} < exact {exact_stack}");
+							assert!(pack >= exact_pack, "{dtype:?} {instr:?} {m}x{n}x{k}: packing {pack} < exact {exact_pack}");
+							let idx = at(i, j, l);
+							prev_m[idx] = stack;
+							prev_p[idx] = pack;
+							if i > 0 {
+								assert!(prev_m[at(i - 1, j, l)] <= stack);
+								assert!(prev_p[at(i - 1, j, l)] <= pack);
+							}
+							if j > 0 {
+								assert!(prev_m[at(i, j - 1, l)] <= stack);
+								assert!(prev_p[at(i, j - 1, l)] <= pack);
+							}
+							if l > 0 {
+								assert!(prev_m[at(i, j, l - 1)] <= stack);
+								assert!(prev_p[at(i, j, l - 1)] <= pack);
+							}
+						}
+					}
+				}
 			}
 		}
 	}
