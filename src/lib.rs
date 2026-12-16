@@ -2368,21 +2368,11 @@ pub fn gemm_team_scratch(dtype: DType, instr: InstrSet, nrows: usize, ncols: usi
 /// `nrows x ncols x depth`, non-decreasing in each argument: `per_domain` is the domain header
 /// of the largest shape plus [`gemm_packing_bound`], and `per_member` is `0`. A caller that
 /// sizes each domain's storage once for many products (t4a-private-gemm-x86#37) can use it in
-/// place of [`gemm_team_scratch`]. `max_domain_width` does not change the result. Returns
-/// [`TeamScratch::EMPTY`] when any of `nrows`, `ncols`, `depth` is `0`.
+/// place of [`gemm_team_scratch`]. It is the same query as [`gemm_team_scratch`].
+/// `max_domain_width` does not change the result. Returns [`TeamScratch::EMPTY`] when any of
+/// `nrows`, `ncols`, `depth` is `0`.
 pub fn gemm_team_scratch_bound(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize, max_domain_width: usize) -> TeamScratch {
-	let _ = max_domain_width;
-	let packing = gemm_packing_bound(dtype, instr, nrows, ncols, depth);
-	if packing == 0 {
-		return TeamScratch::EMPTY;
-	}
-	TeamScratch {
-		per_domain: (CACHE_LINE_BYTES - 1)
-			.saturating_add(TEAM_COUNTER_BYTES)
-			.saturating_add(nrows.saturating_add(ncols))
-			.saturating_add(packing),
-		per_member: 0,
-	}
+	gemm_team_scratch(dtype, instr, nrows, ncols, depth, max_domain_width)
 }
 
 /// Team-driven parallel GEMM on caller storage (t4a-private-gemm-x86#37, #12, #13; NUMA
@@ -3729,26 +3719,21 @@ fn stack_pages(stack: &mut [core::mem::MaybeUninit<u8>], count: usize) -> Option
 }
 
 /// Bytes of caller memory [`gemm_with_stack`] needs for a `nrows x ncols` product of depth
-/// `depth` of `dtype` with `instr`: the exact shape-dependent packing pages for one thread plus
-/// 4095 bytes to align them to a page boundary, so any `&mut [MaybeUninit<u8>]` of this length
-/// suffices regardless of alignment, strides, or orientation (the kernel may transpose the
-/// product).
+/// `depth` of `dtype` with `instr`: a monotone upper bound on the exact packing pages for one
+/// thread plus 4095 bytes to align them to a page boundary, so any `&mut [MaybeUninit<u8>]` of
+/// this length suffices regardless of alignment, strides, or orientation (the kernel may
+/// transpose the product).
 ///
-/// Small shapes ask only for what their blocking actually packs (for example, `64 x 64 x 64`
-/// asks for tens of KiB, well under L2), while large shapes keep the L3-bounded blocking of
-/// [`gemm`]. Returns `0` when `nrows == 0 || ncols == 0 || depth == 0`.
+/// The value never decreases as `nrows`, `ncols`, or `depth` grows: it is computed in a
+/// shape-independent number of steps from the same cache sizes and CPU checks as the kernel, so
+/// one stack sized for the largest product serves every smaller product too
+/// (t4a-private-gemm-x86#37, #47). It is the same query as [`gemm_stack_bound`].
+///
+/// Small shapes stay small (each packed operand is bounded by the rows or columns it can
+/// hold; `64 x 64 x 64` asks for tens of KiB, well under L2), while large shapes are bounded by
+/// the L3-derived blocking of [`gemm`]. Returns `0` when `nrows == 0 || ncols == 0 || depth == 0`.
 pub fn gemm_stack_bytes(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize) -> usize {
-	if nrows == 0 || ncols == 0 || depth == 0 {
-		return 0;
-	}
-	let (l1, r1) = pack_pages_for_orientation(dtype, instr, nrows, ncols, depth, false);
-	let (l2, r2) = pack_pages_for_orientation(dtype, instr, ncols, nrows, depth, false);
-	let pages = (l1 + r1).max(l2 + r2);
-	if pages == 0 {
-		0
-	} else {
-		pages * size_of::<Page>() + (align_of::<Page>() - 1)
-	}
+	gemm_stack_bound(dtype, instr, nrows, ncols, depth)
 }
 
 /// Single-threaded `(lhs_pages, rhs_pages)` upper bound for every orientation-`(m, n, depth)`
@@ -3858,18 +3843,17 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 	(lhs_bytes.div_ceil(size_of::<Page>()), rhs_bytes.div_ceil(size_of::<Page>()))
 }
 
-/// An upper bound on [`gemm_stack_bytes`] over every product of at most
+/// An upper bound on the exact stack requirement of every product of at most
 /// `nrows x ncols x depth`, for callers that size one stack for many products
-/// (t4a-private-gemm-x86#47).
+/// (t4a-private-gemm-x86#37, #47). It is the same query as [`gemm_stack_bytes`].
 ///
-/// [`gemm_stack_bytes`] is exact and is not monotone in the shape (a larger product can ask for
-/// less, for example when its depth leaves the AVX2 streaming driver's range or its blocking
-/// switches). This bound is:
-/// - at least `gemm_stack_bytes(dtype, instr, m, n, k)` for every `m <= nrows`, `n <= ncols`,
-///   `k <= depth`, so a stack of this length serves [`gemm_with_stack`] for all of them;
+/// The bound is:
+/// - at least the exact packing pages of every `m x n x k` product with `m <= nrows`,
+///   `n <= ncols`, `k <= depth`, so a stack of this length serves [`gemm_with_stack`] for all
+///   of them;
 /// - non-decreasing in each of `nrows`, `ncols` and `depth`;
 /// - computed in a number of steps that does not depend on the shape, from the same cache sizes
-///   and CPU checks as [`gemm_stack_bytes`], so it is valid on the host that runs the product.
+///   and CPU checks as the kernel, so it is valid on the host that runs the product.
 ///
 /// Small shapes stay small (each packed operand is bounded by the rows or columns it can
 /// hold); large shapes are bounded by the L3-derived blocking. Returns `0` when any argument
@@ -3931,15 +3915,15 @@ fn pack_pages_par_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize,
 	(lhs_bytes.div_ceil(size_of::<Page>()), rhs_bytes.div_ceil(size_of::<Page>()))
 }
 
-/// An upper bound on [`gemm_packing_bytes`] over every product of at most
+/// An upper bound on the exact per-domain packing storage of every product of at most
 /// `nrows x ncols x depth`, for callers that size one per-domain slab for many products on the
-/// parallel path ([`gemm_with_packing`]; t4a-private-gemm-x86#37, #47).
+/// parallel path ([`gemm_with_packing`]; t4a-private-gemm-x86#37, #47). It is the same query as
+/// [`gemm_packing_bytes`].
 ///
-/// Like [`gemm_stack_bound`] for the single-threaded query, it is at least
-/// `gemm_packing_bytes(dtype, instr, m, n, k)` for every `m <= nrows`, `n <= ncols`,
-/// `k <= depth`, non-decreasing in each argument, and computed in a number of steps that does
-/// not depend on the shape. It covers both orientations and both parallel and inline execution,
-/// as [`gemm_packing_bytes`] does. Returns `0` when any argument is `0`.
+/// It is at least the exact requirement of every `m x n x k` product with `m <= nrows`,
+/// `n <= ncols`, `k <= depth`, non-decreasing in each argument, and computed in a number of
+/// steps that does not depend on the shape. It covers both orientations and both parallel and
+/// inline execution. Returns `0` when any argument is `0`.
 pub fn gemm_packing_bound(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize) -> usize {
 	if nrows == 0 || ncols == 0 || depth == 0 {
 		return 0;
@@ -3956,26 +3940,15 @@ pub fn gemm_packing_bound(dtype: DType, instr: InstrSet, nrows: usize, ncols: us
 /// Bytes of caller-supplied packing storage each [`PackDomain`] needs in [`gemm_with_packing`]
 /// for a `nrows x ncols` product of depth `depth` of `dtype` with `instr`.
 ///
-/// Covers both orientations (the kernel may transpose the product) and both parallel
-/// (`fork.width() > 1`) and inline (`fork.width() <= 1`) execution, including 4095 bytes of
-/// page-alignment padding so any `&mut [MaybeUninit<u8>]` of this length suffices. Small shapes
-/// ask only for what their blocking packs; large shapes keep the L3-bounded blocking of
+/// A monotone upper bound covering both orientations (the kernel may transpose the product) and
+/// both parallel (`fork.width() > 1`) and inline (`fork.width() <= 1`) execution, including
+/// 4095 bytes of page-alignment padding so any `&mut [MaybeUninit<u8>]` of this length suffices.
+/// Because it never decreases as the shape grows, one slab per domain sized for the largest
+/// product serves every smaller product too ([`gemm_packing_bound`] is the same query). Small
+/// shapes ask only for what their blocking packs; large shapes keep the L3-bounded blocking of
 /// [`gemm_with`]. Returns `0` when `nrows == 0 || ncols == 0 || depth == 0`.
 pub fn gemm_packing_bytes(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize) -> usize {
-	if nrows == 0 || ncols == 0 || depth == 0 {
-		return 0;
-	}
-	let mut pages = 0usize;
-	for parallel in [false, true] {
-		let (l1, r1) = pack_pages_for_orientation(dtype, instr, nrows, ncols, depth, parallel);
-		let (l2, r2) = pack_pages_for_orientation(dtype, instr, ncols, nrows, depth, parallel);
-		pages = pages.max(l1 + r1).max(l2 + r2);
-	}
-	if pages == 0 {
-		0
-	} else {
-		pages * size_of::<Page>() + (align_of::<Page>() - 1)
-	}
+	gemm_packing_bound(dtype, instr, nrows, ncols, depth)
 }
 
 /// [`gemm`] on one thread, with the packing memory taken from `stack` instead of the
@@ -6670,10 +6643,11 @@ mod packing_storage_tests {
 		assert_eq!(cap_after_packing, 0, "gemm_with_packing allocated thread-local MEM");
 	}
 
-	/// Returned `gemm_stack_bytes` equals the exact page requirement computed for the kernel plus
-	/// `align_of::<Page>() - 1`, and for `64x64x64` is well under one L3 (in fact under one L2).
+	/// `gemm_stack_bytes` covers the exact page requirement computed for the kernel plus
+	/// `align_of::<Page>() - 1`, is monotone in the shape, and for `64x64x64` is well under one L3
+	/// (in fact under one L2).
 	#[test]
-	fn stack_bytes_matches_kernel_pages_and_is_small_for_64_cubed() {
+	fn stack_bytes_covers_kernel_pages_and_is_small_for_64_cubed() {
 		let l2 = cache::CACHE_INFO[1].cache_bytes;
 		let l3 = cache::CACHE_INFO[2].cache_bytes;
 		for instr in [InstrSet::Avx256, InstrSet::Avx512] {
@@ -6681,12 +6655,67 @@ mod packing_storage_tests {
 				for (m, n, k) in [(1, 1, 1), (64, 64, 64), (256, 128, 96), (512, 512, 512), (4096, 64, 576)] {
 					let (l1, r1) = pack_pages_for_orientation(dtype, instr, m, n, k, false);
 					let (l2p, r2p) = pack_pages_for_orientation(dtype, instr, n, m, k, false);
-					let expected = (l1 + r1).max(l2p + r2p) * size_of::<Page>() + (align_of::<Page>() - 1);
-					assert_eq!(gemm_stack_bytes(dtype, instr, m, n, k), expected);
+					let exact = (l1 + r1).max(l2p + r2p) * size_of::<Page>() + (align_of::<Page>() - 1);
+					let got = gemm_stack_bytes(dtype, instr, m, n, k);
+					assert!(got >= exact, "{dtype:?} {instr:?} {m}x{n}x{k}: {got} < exact {exact}");
 				}
 				let s64 = gemm_stack_bytes(dtype, instr, 64, 64, 64);
 				assert!(s64 < l2, "{dtype:?} {instr:?}: gemm_stack_bytes(64^3)={s64} >= L2={l2}");
 				assert!(s64 * 16 < l3, "{dtype:?} {instr:?}: gemm_stack_bytes(64^3)={s64} not << L3={l3}");
+				assert!(gemm_stack_bytes(dtype, instr, 65, 64, 64) >= s64);
+				assert!(gemm_stack_bytes(dtype, instr, 64, 65, 64) >= s64);
+				assert!(gemm_stack_bytes(dtype, instr, 64, 64, 65) >= s64);
+			}
+		}
+	}
+
+	/// The public monotone queries are at least the exact page requirement of every smaller shape
+	/// on a grid (the exact internal query is the oracle), and never decrease along any axis.
+	#[test]
+	fn monotone_queries_cover_exact_pages_on_grid() {
+		let dims = [1, 2, 7, 23, 24, 31, 32, 33, 47, 48, 49, 64, 65, 96, 128, 200, 257, 512, 513, 514, 1024, 2049, 4096];
+		let depths = [1, 2, 16, 32, 33, 64, 65, 255, 257, 511, 512, 513, 514, 1023, 1024];
+		for instr in [InstrSet::Avx256, InstrSet::Avx512] {
+			for dtype in [DType::F32, DType::F64, DType::C32, DType::C64] {
+				let pad = align_of::<Page>() - 1;
+				let mut prev_m = vec![0usize; dims.len() * dims.len() * depths.len()];
+				let mut prev_p = vec![0usize; dims.len() * dims.len() * depths.len()];
+				let at = |i: usize, j: usize, l: usize| (i * dims.len() + j) * depths.len() + l;
+				for (i, &m) in dims.iter().enumerate() {
+					for (j, &n) in dims.iter().enumerate() {
+						for (l, &k) in depths.iter().enumerate() {
+							let (l1, r1) = pack_pages_for_orientation(dtype, instr, m, n, k, false);
+							let (l2, r2) = pack_pages_for_orientation(dtype, instr, n, m, k, false);
+							let exact_stack = (l1 + r1).max(l2 + r2) * size_of::<Page>() + pad;
+							let mut exact_pack_pages = 0usize;
+							for parallel in [false, true] {
+								let (a, b) = pack_pages_for_orientation(dtype, instr, m, n, k, parallel);
+								let (c, d) = pack_pages_for_orientation(dtype, instr, n, m, k, parallel);
+								exact_pack_pages = exact_pack_pages.max(a + b).max(c + d);
+							}
+							let exact_pack = exact_pack_pages * size_of::<Page>() + pad;
+							let stack = gemm_stack_bytes(dtype, instr, m, n, k);
+							let pack = gemm_packing_bytes(dtype, instr, m, n, k);
+							assert!(stack >= exact_stack, "{dtype:?} {instr:?} {m}x{n}x{k}: stack {stack} < exact {exact_stack}");
+							assert!(pack >= exact_pack, "{dtype:?} {instr:?} {m}x{n}x{k}: packing {pack} < exact {exact_pack}");
+							let idx = at(i, j, l);
+							prev_m[idx] = stack;
+							prev_p[idx] = pack;
+							if i > 0 {
+								assert!(prev_m[at(i - 1, j, l)] <= stack);
+								assert!(prev_p[at(i - 1, j, l)] <= pack);
+							}
+							if j > 0 {
+								assert!(prev_m[at(i, j - 1, l)] <= stack);
+								assert!(prev_p[at(i, j - 1, l)] <= pack);
+							}
+							if l > 0 {
+								assert!(prev_m[at(i, j, l - 1)] <= stack);
+								assert!(prev_p[at(i, j, l - 1)] <= pack);
+							}
+						}
+					}
+				}
 			}
 		}
 	}
