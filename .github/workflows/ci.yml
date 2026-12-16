@@ -50,6 +50,9 @@ jobs:
         # dtypes and both instruction sets (size queries only); plus one bound-sized stack serving
         # gemm_with_stack for smaller products whose exact request is larger.
         run: cargo test --profile ci --test stack_bound -- --nocapture
+      - name: Monotone bounds on gemm_packing_bytes and gemm_team_scratch (#37, #47)
+        # the same two properties for the parallel and team size queries (size queries only)
+        run: cargo test --profile ci --test packing_bound -- --nocapture
       - name: A window of a product rounds as the whole product (#24)
         # Both instruction sets the runner has, with a skip line for each it lacks: the f64
         # AVX-512 kernel choice (`nrows > 48`) runs only on an AVX-512 runner.
