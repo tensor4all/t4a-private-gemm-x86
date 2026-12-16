@@ -6003,6 +6003,26 @@ mod packing_storage_tests {
 mod tests_milli_par_tiling {
 	use super::*;
 
+	/// The strip claim (#13) applies only at depth <= 64, with more than one row job per strip,
+	/// and with at least two strips per member of the domain's job range.
+	#[test]
+	fn strip_claim_predicate_exact_values() {
+		// depth class: 64 claims strips, 65 does not
+		assert!(claims_strips(64, 4, 0, 4 * 8, 4));
+		assert!(!claims_strips(65, 4, 0, 4 * 8, 4));
+		// one row job per strip: nothing to group
+		assert!(!claims_strips(16, 1, 0, 100, 2));
+		// exactly two strips per member, and one short of it
+		assert!(claims_strips(16, 11, 0, 11 * 8, 4));
+		assert!(!claims_strips(16, 11, 0, 11 * 7, 4));
+		// a domain range that starts and ends inside strips counts every strip it touches:
+		// jobs 5..39 with 11 rows touch strips 0, 1, 2, 3
+		assert!(claims_strips(16, 11, 5, 39, 2));
+		assert!(!claims_strips(16, 11, 5, 39, 3));
+		// an empty range never claims strips
+		assert!(!claims_strips(16, 11, 7, 7, 1));
+	}
+
 	struct ScopeFork(usize);
 
 	impl Fork for ScopeFork {
