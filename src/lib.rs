@@ -245,8 +245,8 @@ fn linux_numa_current_node() -> Option<u32> {
 #[cfg(target_os = "linux")]
 const MPOL_MF_MOVE: libc::c_ulong = 1 << 1;
 
-/// Detach any `mbind` policy from the range before its allocation is freed, so an allocator that
-/// retains the virtual range cannot carry the fork's node restriction into later allocations.
+/// Best-effort reset after an attempted bind, including one that may have changed policy only
+/// partially. The mapping is unmapped regardless of the reset result.
 #[cfg(target_os = "linux")]
 fn reset_numa_policy(ptr: *mut u8, bytes: usize) {
 	// SAFETY: `ptr`/`bytes` are the live page-aligned range previously bound; MPOL_DEFAULT takes
@@ -268,19 +268,17 @@ fn reset_numa_policy(ptr: *mut u8, bytes: usize) {
 /// deterministically: the distinct participant nodes are sorted ascending; fresh pages are
 /// first-touched in 2 MiB stripes owned by that list (`stripe s -> nodes[s % n]`), existing pages
 /// are moved to their stripe's node with `move_pages`, and the range is bound to the fork's nodes
-/// with `mbind(MPOL_BIND | MPOL_MF_MOVE)`. Off Linux, on a single-node host, or when the kernel
-/// cannot report a participant's node, this is a no-op (best-effort fallback: placement and
-/// migration failures simply leave the buffer as before).
+/// with `mbind(MPOL_BIND | MPOL_MF_MOVE)`. Use ordinary page-aligned storage when placement is
+/// disabled. When discovery or a syscall fails, placement may be partial or unchanged.
 fn place_packing_for_fork(storage: &mut AlignedMem, pages: usize, fork: Option<&dyn Fork>, n_threads: usize) {
-	let _ = (pages, fork, n_threads);
+	let _ = (fork, n_threads);
 	#[cfg(target_os = "linux")]
-	{
-		let Some(fork) = fork else { return };
-		if n_threads <= 1 || pages == 0 || !numa_placement_enabled() {
-			return;
-		}
+	if let Some(fork) = fork.filter(|_| n_threads > 1 && pages != 0 && numa_placement_enabled()) {
+		storage.ensure_numa_aligned(pages);
 		linux_numa_place(storage, pages, fork);
+		return;
 	}
+	storage.ensure_pages(pages);
 }
 
 #[cfg(target_os = "linux")]
@@ -316,15 +314,11 @@ fn linux_numa_place(storage: &mut AlignedMem, pages: usize, fork: &dyn Fork) {
 	let bytes = pages * NUMA_PAGE_BYTES;
 	let stripe_pages = NUMA_STRIPE_BYTES / NUMA_PAGE_BYTES;
 
-	// Only the aligned-2 MiB allocation lines its stripes up with transparent huge pages.
-	storage.ensure_numa_aligned(pages);
 	let ptr = storage.ptr;
 	let ptr_addr = ptr as usize;
-	let prev_placed = storage.placed_bytes;
-	let fresh_start = prev_placed.min(bytes);
+	let fresh_start = storage.placed_bytes;
+	let placed_bytes = fresh_start.max(bytes);
 	let mask_changed = !storage.mask_valid || storage.mask != mask;
-
-	let mut moved_ok = true;
 	// First-touch pages that have never been placed by this allocation. One member of each node
 	// touches every page of the 2 MiB stripes assigned to that node, so transparent huge pages
 	// land on the stripe's node and smaller mappings are still deterministic.
@@ -364,22 +358,13 @@ fn linux_numa_place(storage: &mut AlignedMem, pages: usize, fork: &dyn Fork) {
 		if !touch_ok.load(Ordering::Relaxed) || done[..n_nodes].iter().any(|d| d.load(Ordering::Acquire) == 0) {
 			return;
 		}
-		// Writes do not move pages that are already resident (for example pages first touched by a
-		// serial `gemm` on this thread), so put every current page on its stripe's node.
-		moved_ok &= move_pages_by_stripe(ptr, bytes, nodes);
-	} else if mask_changed && prev_placed > 0 {
-		// The fork's node set changed: move already-placed pages to their new stripe node.
-		moved_ok &= move_pages_by_stripe(ptr, prev_placed, nodes);
 	}
 
-	// Bind the entire tracked range, even when this product uses only a prefix. Otherwise a
-	// node-set change leaves the unused tail under its old policy. MPOL_MF_MOVE asks the kernel
-	// to migrate pages outside the mask. The next product attempts the bind again regardless
-	// of the result; an external move_pages can still move pages after this call.
-	let placed_bytes = prev_placed.max(bytes);
+	// Migrate and bind the same tracked extent, including an unused tail on smaller products.
+	let moved_ok = !(mask_changed || fresh_start < bytes) || move_pages_by_stripe(ptr, placed_bytes, nodes);
 	// SAFETY: `ptr`/`placed_bytes` are a live page-aligned allocation range; `mask` has 1024 node bits
 	// and `mbind_maxnode(max_node)` accounts for the syscall's maxnode convention.
-	unsafe {
+	let bound_ok = unsafe {
 		libc::syscall(
 			libc::SYS_mbind,
 			ptr as *mut libc::c_void,
@@ -388,14 +373,13 @@ fn linux_numa_place(storage: &mut AlignedMem, pages: usize, fork: &dyn Fork) {
 			mask.as_ptr(),
 			mbind_maxnode(max_node) as libc::c_ulong,
 			MPOL_MF_MOVE,
-		);
-	}
-	storage.numa_bound = true;
-
+		) == 0
+	};
+	// A failed bind may have partially changed policy. Keep the attempted extent for cleanup,
+	// but retry stripe migration if either syscall failed.
 	storage.placed_bytes = placed_bytes;
 	storage.mask = mask;
-	// If migration failed, leave the mask invalid so the next product retries it.
-	storage.mask_valid = moved_ok;
+	storage.mask_valid = moved_ok && bound_ok;
 }
 
 /// Move the pages of `[ptr, ptr + bytes)` to the node of their 2 MiB stripe in `nodes`. Returns
@@ -2661,17 +2645,15 @@ pub unsafe fn gemm_with_scratch(
 /// * The range is bound to the fork's nodes with `mbind(MPOL_BIND | MPOL_MF_MOVE)` on every
 ///   product. This requests migration of pages outside the mask and prevents automatic NUMA
 ///   balancing on the bound range; it does not prevent a later external `move_pages` from
-///   moving pages outside the mask (#13). When the fork's node set changes, or when the pages were
-///   already resident from an unplaced use of the buffer, `move_pages` puts each page on its
-///   stripe's node.
+///   moving pages outside the mask (#13). On first use, growth, a node-set change, or retrying
+///   invalid placement, `move_pages` attempts to put each page on its stripe's node.
 /// * The kernel calls are best effort: if `getcpu` cannot report every participant's node, if a
 ///   participant's node changes between the two `Fork::run` calls, or if `move_pages`/`mbind`
 ///   fails, the placement may be partial or unchanged; later products retry it.
 /// * Off Linux, on a single-node host, and for width <= 1 no placement runs, and a fresh buffer
-///   keeps its page-sized allocation as before. A width <= 1 call does no placement itself; if it
-///   reuses a buffer from an earlier parallel call, that buffer keeps its existing alignment and
-///   binding. `PRIVATE_GEMM_X86_NUMA=0` in the environment at the first call disables the
-///   placement for same-binary A/B measurements (see [`init`]).
+///   keeps its page-sized allocation as before. A plain call using `MEM` discards any previous
+///   NUMA mapping rather than reusing a bound buffer. `PRIVATE_GEMM_X86_NUMA=0` at the first call
+///   disables placement for same-binary A/B measurements (see [`init`]).
 ///
 /// At small depth (a depth block of at most 64) with at least two output column strips per
 /// member, each claim takes a whole column strip rather than one row-adjacent tile (#13);
@@ -3387,7 +3369,6 @@ unsafe fn gemm_impl(
 	}
 
 	let mut use_mem = |storage: &mut AlignedMem| {
-		storage.ensure_pages(needed_pages);
 		place_packing_for_fork(storage, needed_pages, fork, n_threads);
 		run(storage.as_pages_mut(needed_pages), None);
 	};
@@ -3411,11 +3392,11 @@ struct Page([u8; 4096]);
 struct AlignedMem {
 	ptr: *mut u8,
 	bytes: usize,
-	align: usize,
+	#[cfg(target_os = "linux")]
+	mapping: Option<(*mut libc::c_void, usize)>,
 	placed_bytes: usize,
 	mask: [u64; NUMA_MASK_WORDS],
 	mask_valid: bool,
-	numa_bound: bool,
 }
 
 impl AlignedMem {
@@ -3423,56 +3404,63 @@ impl AlignedMem {
 		Self {
 			ptr: core::ptr::null_mut(),
 			bytes: 0,
-			align: NUMA_PAGE_BYTES,
+			#[cfg(target_os = "linux")]
+			mapping: None,
 			placed_bytes: 0,
 			mask: [0; NUMA_MASK_WORDS],
 			mask_valid: false,
-			numa_bound: false,
 		}
-	}
-
-	fn realloc(&mut self, need: usize, align: usize) {
-		let size = if align > NUMA_PAGE_BYTES { need.div_ceil(align) * align } else { need };
-		let layout = core::alloc::Layout::from_size_align(size, align).expect("packing buffer layout");
-		let new_ptr = unsafe { std::alloc::alloc(layout) };
-		if new_ptr.is_null() {
-			std::alloc::handle_alloc_error(layout);
-		}
-		if !self.ptr.is_null() {
-			#[cfg(target_os = "linux")]
-			if self.numa_bound {
-				reset_numa_policy(self.ptr, self.bytes);
-			}
-			let old = core::alloc::Layout::from_size_align(self.bytes, self.align).expect("old packing buffer layout");
-			// SAFETY: `self.ptr` was allocated with `old`.
-			unsafe { std::alloc::dealloc(self.ptr, old) };
-		}
-		self.ptr = new_ptr;
-		self.bytes = size;
-		self.align = align;
-		self.placed_bytes = 0;
-		self.mask = [0; NUMA_MASK_WORDS];
-		self.mask_valid = false;
-		self.numa_bound = false;
 	}
 
 	fn ensure_pages(&mut self, pages: usize) {
+		#[cfg(target_os = "linux")]
+		if self.mapping.is_some() {
+			*self = Self::new();
+		}
 		let need = pages * core::mem::size_of::<Page>();
 		if need > self.bytes {
-			let align = if self.ptr.is_null() { NUMA_PAGE_BYTES } else { self.align };
-			self.realloc(need, align);
+			let layout = core::alloc::Layout::from_size_align(need, NUMA_PAGE_BYTES).expect("packing buffer layout");
+			let ptr = unsafe { std::alloc::alloc(layout) };
+			if ptr.is_null() {
+				std::alloc::handle_alloc_error(layout);
+			}
+			*self = Self { ptr, bytes: need, ..Self::new() };
 		}
 	}
 
+	#[cfg(target_os = "linux")]
 	fn ensure_numa_aligned(&mut self, pages: usize) {
 		let need = pages * core::mem::size_of::<Page>();
-		let aligned = !self.ptr.is_null() && (self.ptr as usize) % NUMA_STRIPE_BYTES == 0 && self.align == NUMA_STRIPE_BYTES;
-		if !aligned || need > self.bytes {
-			self.realloc(need, NUMA_STRIPE_BYTES);
+		if self.mapping.is_some() && need <= self.bytes {
+			return;
 		}
+		let layout = core::alloc::Layout::from_size_align(need, NUMA_STRIPE_BYTES).expect("NUMA packing buffer layout");
+		let bytes = layout.pad_to_align().size();
+		let len = bytes.checked_add(NUMA_STRIPE_BYTES - NUMA_PAGE_BYTES).expect("NUMA packing mapping size");
+		// Use a dedicated mapping so a failed reset cannot leak policy to the allocator.
+		let base = unsafe {
+			libc::mmap(
+				core::ptr::null_mut(),
+				len,
+				libc::PROT_READ | libc::PROT_WRITE,
+				libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+				-1,
+				0,
+			)
+		};
+		if base == libc::MAP_FAILED {
+			std::alloc::handle_alloc_error(layout);
+		}
+		let offset = (base as usize).wrapping_neg() & (NUMA_STRIPE_BYTES - 1);
+		// SAFETY: the Linux x86 mapping is page-aligned; offset fits the reserved padding.
+		let ptr = unsafe { base.cast::<u8>().add(offset) };
+		*self = Self { ptr, bytes, mapping: Some((base, len)), ..Self::new() };
 	}
 
 	fn as_pages_mut(&mut self, pages: usize) -> &mut [core::mem::MaybeUninit<Page>] {
+		if pages == 0 {
+			return &mut [];
+		}
 		// SAFETY: `ensure_pages`/`ensure_numa_aligned` allocated at least `pages` pages aligned to
 		// `Page`, and uninitialised bytes are valid `MaybeUninit<Page>`.
 		unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<core::mem::MaybeUninit<Page>>(), pages) }
@@ -3485,13 +3473,18 @@ impl AlignedMem {
 
 impl Drop for AlignedMem {
 	fn drop(&mut self) {
-		if !self.ptr.is_null() {
-			#[cfg(target_os = "linux")]
-			if self.numa_bound {
-				reset_numa_policy(self.ptr, self.bytes);
+		#[cfg(target_os = "linux")]
+		if let Some((base, len)) = self.mapping {
+			if self.placed_bytes != 0 {
+				reset_numa_policy(self.ptr, self.placed_bytes);
 			}
-			let old = core::alloc::Layout::from_size_align(self.bytes, self.align).expect("old packing buffer layout");
-			// SAFETY: `self.ptr` was allocated with `old` in `realloc`.
+			// SAFETY: this is the original live mapping returned by mmap.
+			unsafe { libc::munmap(base, len) };
+			return;
+		}
+		if !self.ptr.is_null() {
+			let old = core::alloc::Layout::from_size_align(self.bytes, NUMA_PAGE_BYTES).expect("old packing buffer layout");
+			// SAFETY: `self.ptr` was allocated with `old` in `ensure_pages`.
 			unsafe { std::alloc::dealloc(self.ptr, old) };
 		}
 	}
@@ -6340,8 +6333,6 @@ mod tests_numa_placement {
 		assert_eq!(numa_collect_nodes(&mask, &mut out), 0);
 	}
 
-	/// Without placement the packing buffer stays page-sized and page-aligned; only the NUMA
-	/// path reallocates it 2 MiB aligned.
 	/// Linux `mbind` needs `maxnode >= highest_node + 2`; empirically `maxnode = 1` for node 0
 	/// returned EINVAL and `maxnode = 2` succeeded.
 	#[test]
@@ -6356,14 +6347,27 @@ mod tests_numa_placement {
 		let mut mem = AlignedMem::new();
 		mem.ensure_pages(1);
 		assert_eq!(mem.capacity(), 1);
-		assert_eq!(mem.align, NUMA_PAGE_BYTES);
 		assert_eq!(mem.ptr as usize % NUMA_PAGE_BYTES, 0);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn numa_packing_mapping_is_aligned_and_discarded_for_plain_calls() {
+		let mut mem = AlignedMem::new();
+		mem.ensure_pages(1);
 		mem.ensure_numa_aligned(3);
 		assert_eq!(mem.ptr as usize % NUMA_STRIPE_BYTES, 0);
 		assert_eq!(mem.bytes % NUMA_STRIPE_BYTES, 0);
 		assert!(mem.capacity() >= 3);
 		assert_eq!(mem.placed_bytes, 0);
 		assert!(!mem.mask_valid);
+		let ptr = mem.ptr;
+		mem.ensure_numa_aligned(1);
+		assert_eq!(mem.ptr, ptr);
+		place_packing_for_fork(&mut mem, 1, None, 1);
+		assert!(mem.mapping.is_none());
+		assert_eq!(mem.capacity(), 1);
+		mem.ensure_numa_aligned(1); // Exercise mapping cleanup through Drop as well.
 	}
 }
 
