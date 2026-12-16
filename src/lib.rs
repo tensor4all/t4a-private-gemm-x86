@@ -2074,6 +2074,27 @@ pub fn gemm_team_scratch(dtype: DType, instr: InstrSet, nrows: usize, ncols: usi
 	}
 }
 
+/// An upper bound on [`gemm_team_scratch`] over every product of at most
+/// `nrows x ncols x depth`, non-decreasing in each argument: `per_domain` is the domain header
+/// of the largest shape plus [`gemm_packing_bound`], and `per_member` is `0`. A caller that
+/// sizes each domain's storage once for many products (t4a-private-gemm-x86#37) can use it in
+/// place of [`gemm_team_scratch`]. `max_domain_width` does not change the result. Returns
+/// [`TeamScratch::EMPTY`] when any of `nrows`, `ncols`, `depth` is `0`.
+pub fn gemm_team_scratch_bound(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize, max_domain_width: usize) -> TeamScratch {
+	let _ = max_domain_width;
+	let packing = gemm_packing_bound(dtype, instr, nrows, ncols, depth);
+	if packing == 0 {
+		return TeamScratch::EMPTY;
+	}
+	TeamScratch {
+		per_domain: (CACHE_LINE_BYTES - 1)
+			.saturating_add(TEAM_COUNTER_BYTES)
+			.saturating_add(nrows.saturating_add(ncols))
+			.saturating_add(packing),
+		per_member: 0,
+	}
+}
+
 /// Team-driven parallel GEMM on caller storage (t4a-private-gemm-x86#37, #12, #13; NUMA
 /// workspace v1 spec §5): like [`gemm_with_packing`], but the L3 domains reach the kernel as a
 /// per-participant map (`domains[p]` for participant `p`, D6) rather than contiguous ranges, and
@@ -3369,7 +3390,8 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 			let rows = a.min(cap(&row_chunk).max(l2_r)).next_multiple_of(mr);
 			lhs_bytes = lhs_bytes.max(rows.saturating_mul(kc).saturating_mul(sizeof));
 			if a >= l3_r {
-				let cols = b.min(2 * a / 3).min(cap(&col_chunk)).next_multiple_of(nr);
+				// `m >= 3 n / 2` (integer division) admits `n <= (2 m + 1) / 3`.
+				let cols = b.min((2 * a + 1) / 3).min(cap(&col_chunk)).next_multiple_of(nr);
 				rhs_bytes = rhs_bytes.max(cols.saturating_mul(kc).saturating_mul(sizeof));
 			}
 		}
@@ -3445,6 +3467,75 @@ pub fn gemm_stack_bound(dtype: DType, instr: InstrSet, nrows: usize, ncols: usiz
 	let (l1, r1) = pack_pages_bound_for_orientation(dtype, instr, nrows, ncols, depth);
 	let (l2, r2) = pack_pages_bound_for_orientation(dtype, instr, ncols, nrows, depth);
 	let pages = (l1 + r1).max(l2 + r2);
+	pages * size_of::<Page>() + (align_of::<Page>() - 1)
+}
+
+/// Parallel (`parallel == true`) `(lhs_pages, rhs_pages)` upper bound for every
+/// orientation-`(m, n, depth)` product with `m <= a`, `n <= b`, `depth <= k` (all three
+/// non-zero), non-decreasing in `a`, `b` and `k`, in a number of steps that does not depend on
+/// the shape.
+///
+/// In the parallel plan the first three levels hold `m` (`n`) itself or more and level 3 holds
+/// `c3 = l3_r / 16 * 16` rows, a value that does not depend on `m`; every level above it is
+/// at least `c3`. When `c3 > l3_r / 2`, levels 0 to 3 all have a zero packed stride, so the
+/// packed extent is `min(m, c3)` rounded up to the leaf alignment (which divides `mr`; `nr`
+/// for the rhs). Otherwise (an L3 of a few KiB), each level with a stride adds at most one
+/// partial leaf, so `m + mr` rows bound it. The depth classes and the two kernel geometries are
+/// covered as in [`pack_pages_bound_for_orientation`].
+fn pack_pages_par_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: usize, k: usize) -> (usize, usize) {
+	let (sizeof, _) = dtype_layout(dtype);
+	let cache = *cache::CACHE_INFO;
+	let l2 = cache[1].cache_bytes / sizeof;
+	let l3 = cache[2].cache_bytes / sizeof;
+
+	let mut lhs_bytes = 0usize;
+	let mut rhs_bytes = 0usize;
+	let kc_max = k.min(DEPTH_BLOCK);
+	let geometries = [kernel_geometry(instr, dtype, 0), kernel_geometry(instr, dtype, usize::MAX)];
+	for f in 1..=kc_max.div_ceil(64) {
+		let kc = kc_max.min(64 * f);
+		let l2_r = l2 / 64 / f;
+		let l3_r = l3 / 64 / f;
+		for &(mr, nr, _) in &geometries {
+			let (row_chunk, col_chunk, _, _) = plan_chunks(1, 1, kc, sizeof, mr, nr, l2_r, l3_r, true);
+			let extent = |x: usize, c3: usize, leaf: usize| {
+				if c3 > l3_r / 2 {
+					x.min(c3).next_multiple_of(leaf)
+				} else {
+					x.saturating_add(leaf)
+				}
+			};
+			let rows = extent(a, row_chunk[3], mr);
+			lhs_bytes = lhs_bytes.max(rows.saturating_mul(kc).saturating_mul(sizeof));
+			// The packed rhs exists only for a tall product: `m >= l3_r` and `3 n / 2 <= m`.
+			if a >= l3_r {
+				let cols = extent(b.min((2 * a + 1) / 3), col_chunk[3], nr);
+				rhs_bytes = rhs_bytes.max(cols.saturating_mul(kc).saturating_mul(sizeof));
+			}
+		}
+	}
+	(lhs_bytes.div_ceil(size_of::<Page>()), rhs_bytes.div_ceil(size_of::<Page>()))
+}
+
+/// An upper bound on [`gemm_packing_bytes`] over every product of at most
+/// `nrows x ncols x depth`, for callers that size one per-domain slab for many products on the
+/// parallel path ([`gemm_with_packing`]; t4a-private-gemm-x86#37, #47).
+///
+/// Like [`gemm_stack_bound`] for the single-threaded query, it is at least
+/// `gemm_packing_bytes(dtype, instr, m, n, k)` for every `m <= nrows`, `n <= ncols`,
+/// `k <= depth`, non-decreasing in each argument, and computed in a number of steps that does
+/// not depend on the shape. It covers both orientations and both parallel and inline execution,
+/// as [`gemm_packing_bytes`] does. Returns `0` when any argument is `0`.
+pub fn gemm_packing_bound(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize) -> usize {
+	if nrows == 0 || ncols == 0 || depth == 0 {
+		return 0;
+	}
+	let mut pages = 0usize;
+	for (a, b) in [(nrows, ncols), (ncols, nrows)] {
+		let (l, r) = pack_pages_bound_for_orientation(dtype, instr, a, b, depth);
+		let (lp, rp) = pack_pages_par_bound_for_orientation(dtype, instr, a, b, depth);
+		pages = pages.max(l + r).max(lp + rp);
+	}
 	pages * size_of::<Page>() + (align_of::<Page>() - 1)
 }
 

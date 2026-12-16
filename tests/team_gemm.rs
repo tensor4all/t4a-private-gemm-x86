@@ -18,6 +18,7 @@ use std::mem::MaybeUninit;
 
 use private_gemm_x86::{
 	Accum, DType, DomainSlot, DstKind, Fork, IType, InstrSet, MilliScratch, TeamScratch, gemm_packing_bytes, gemm_team, gemm_team_scratch,
+	gemm_team_scratch_bound,
 	gemm_with_scratch,
 };
 
@@ -246,12 +247,17 @@ impl Guarded {
 }
 
 fn run_team(dtype: DType, instr: InstrSet, c: Case, fork: &dyn Fork, map: &[usize]) -> Vec<u64> {
+	let req = gemm_team_scratch(dtype, instr, c.m, c.n, c.k, 0);
+	assert_eq!(req.per_member, 0);
+	run_team_sized(dtype, instr, c, fork, map, req.per_domain)
+}
+
+/// `run_team` with `per_domain_len` bytes of storage per domain.
+fn run_team_sized(dtype: DType, instr: InstrSet, c: Case, fork: &dyn Fork, map: &[usize], per_domain_len: usize) -> Vec<u64> {
 	let mut ops = Operands::new(dtype, c);
 	let (drs, dcs, lrs, lcs, rrs, rcs) = strides(c);
 	let n_domains = map.iter().max().unwrap() + 1;
-	let req = gemm_team_scratch(dtype, instr, c.m, c.n, c.k, 0);
-	assert_eq!(req.per_member, 0);
-	let mut store: Vec<Guarded> = (0..n_domains).map(|d| Guarded::new(req.per_domain, 0xD0 + d as u8)).collect();
+	let mut store: Vec<Guarded> = (0..n_domains).map(|d| Guarded::new(per_domain_len, 0xD0 + d as u8)).collect();
 	let slots = slots(map);
 	{
 		let mut per_domain: Vec<&mut [MaybeUninit<u8>]> = store.iter_mut().map(|g| g.payload()).collect();
@@ -535,6 +541,42 @@ fn small_depth_strip_claim_covers_every_tile_once() {
 
 /// `gemm_team_scratch` is `gemm_packing_bytes` plus the header (63 + 64 + m + n bytes), no
 /// per-member storage, empty for empty shapes, and well under one L3 for `64 x 64 x 64`.
+/// One storage per domain sized by `gemm_team_scratch_bound` of the largest product serves
+/// `gemm_team` for every smaller product of the list, including ones whose exact request differs
+/// in either direction, with `gemm_with_scratch`'s output bit for bit (#37, #47).
+#[test]
+fn one_bound_sized_storage_serves_every_smaller_product() {
+	let (big_m, big_n, big_k) = (256, 320, 1023);
+	let smaller = [
+		case(256, 256, 128),
+		case(64, 64, 513),
+		case(64, 64, 514),
+		case(100, 100, 257),
+		case(256, 320, 1023),
+		case(37, 91, 600),
+		case(1, 1, 1),
+	];
+	for instr in instrs() {
+		for dtype in DTYPES {
+			let bound = gemm_team_scratch_bound(dtype, instr, big_m, big_n, big_k, 2);
+			assert_eq!(bound.per_member, 0);
+			for c in smaller {
+				let exact = gemm_team_scratch(dtype, instr, c.m, c.n, c.k, 2).per_domain;
+				assert!(
+					bound.per_domain >= exact,
+					"{dtype:?} {instr:?} {c:?}: bound {} < exact {exact}",
+					bound.per_domain
+				);
+				let want = run_scratch(dtype, instr, c, &ScopeFork(4));
+				for map in [&[0usize, 0, 0, 0][..], &[0, 1, 0, 1]] {
+					let got = run_team_sized(dtype, instr, c, &ScopeFork(4), map, bound.per_domain);
+					assert_eq!(got, want, "{dtype:?} {instr:?} {c:?} map {map:?}");
+				}
+			}
+		}
+	}
+}
+
 #[test]
 fn team_scratch_follows_the_shape() {
 	for instr in [InstrSet::Avx256, InstrSet::Avx512] {
