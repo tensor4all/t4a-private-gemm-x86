@@ -73,6 +73,8 @@ jobs:
         run: |
           cargo test --profile ci --lib packed_avx2
           cargo test --profile ci --test avx256_f64_depth
+      - name: Serial path without rayon never runs a fork or NUMA placement
+        run: cargo test --profile ci --no-default-features --test serial_no_rayon
       - name: Parallel tall threshold and non-tall bitwise agreement (#42)
         run: cargo test --profile ci --lib tests_milli_par_tiling -- --nocapture
       - name: The mixed-instruction GEMM test runs its AVX256 arm

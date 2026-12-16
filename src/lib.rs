@@ -117,13 +117,15 @@ mod packed_avx2_f32;
 /// it. A program that would rather pay it at start-up than inside its first parallel region
 /// calls this first; nothing else has to call it.
 ///
-/// It also reads the `PRIVATE_GEMM_X86_STRIP_CLAIM` (#13) and `PRIVATE_GEMM_X86_NUMA` switches
-/// once, so the first parallel product does not read the environment (which allocates) either.
+/// With the `rayon` feature it also reads the `PRIVATE_GEMM_X86_STRIP_CLAIM` (#13) and
+/// `PRIVATE_GEMM_X86_NUMA` switches once, so the first parallel product does not read the
+/// environment (which allocates) either.
 #[inline]
 pub fn init() {
 	cache::init();
 	#[cfg(feature = "rayon")]
 	strip_claim_enabled();
+	#[cfg(feature = "rayon")]
 	numa_placement_enabled();
 }
 
@@ -272,7 +274,7 @@ fn reset_numa_policy(ptr: *mut u8, bytes: usize) {
 /// disabled. When discovery or a syscall fails, placement may be partial or unchanged.
 fn place_packing_for_fork(storage: &mut AlignedMem, pages: usize, fork: Option<&dyn Fork>, n_threads: usize) {
 	let _ = (fork, n_threads);
-	#[cfg(target_os = "linux")]
+	#[cfg(all(target_os = "linux", feature = "rayon"))]
 	if let Some(fork) = fork.filter(|_| n_threads > 1 && pages != 0 && numa_placement_enabled()) {
 		storage.ensure_numa_aligned(pages);
 		linux_numa_place(storage, pages, fork);
@@ -281,7 +283,7 @@ fn place_packing_for_fork(storage: &mut AlignedMem, pages: usize, fork: Option<&
 	storage.ensure_pages(pages);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "rayon"))]
 fn linux_numa_place(storage: &mut AlignedMem, pages: usize, fork: &dyn Fork) {
 	use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
 
@@ -2622,7 +2624,9 @@ pub unsafe fn gemm_with_scratch(
 ///
 /// # NUMA placement of the shared packing buffer
 ///
-/// For width > 1 on Linux hosts with more than one NUMA node, the calling thread's shared packed
+/// NUMA placement requires the `rayon` feature; without it the kernel runs serially and never
+/// calls `fork.run`. With `rayon`, for width > 1 on Linux hosts with more than one NUMA node,
+/// the calling thread's shared packed
 /// LHS/RHS buffer (`MEM`) is homed deliberately instead of whichever node happens to claim the
 /// first jobs (#12, #13):
 ///
@@ -3418,7 +3422,7 @@ impl AlignedMem {
 		}
 	}
 
-	#[cfg(target_os = "linux")]
+	#[cfg(all(target_os = "linux", feature = "rayon"))]
 	fn ensure_numa_aligned(&mut self, pages: usize) {
 		let need = pages * core::mem::size_of::<Page>();
 		if self.mapping.is_some() && need <= self.bytes {
@@ -6323,7 +6327,7 @@ mod tests_numa_placement {
 		assert_eq!(mem.ptr as usize % NUMA_PAGE_BYTES, 0);
 	}
 
-	#[cfg(target_os = "linux")]
+	#[cfg(all(target_os = "linux", feature = "rayon"))]
 	#[test]
 	fn numa_packing_mapping_is_aligned_and_discarded_for_plain_calls() {
 		let mut mem = AlignedMem::new();
