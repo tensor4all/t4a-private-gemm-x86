@@ -116,9 +116,22 @@ mod packed_avx2_f32;
 /// The probe is a `OnceLock`, so this is cheap and idempotent, and later products do not repeat
 /// it. A program that would rather pay it at start-up than inside its first parallel region
 /// calls this first; nothing else has to call it.
+///
+/// It also reads the `PRIVATE_GEMM_X86_STRIP_CLAIM` switch (#13) once, so the first parallel
+/// product does not read the environment (which allocates) either.
 #[inline]
 pub fn init() {
 	cache::init();
+	#[cfg(feature = "rayon")]
+	strip_claim_enabled();
+}
+
+/// Whether the small-depth strip claim (#13) is on: unless `PRIVATE_GEMM_X86_STRIP_CLAIM=0` was in
+/// the environment at the first call in this process.
+#[cfg(feature = "rayon")]
+fn strip_claim_enabled() -> bool {
+	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ENABLED.get_or_init(|| std::env::var_os("PRIVATE_GEMM_X86_STRIP_CLAIM").is_none_or(|v| v != "0"))
 }
 
 const FLAGS_ACCUM: usize = 1 << 0;
@@ -1030,10 +1043,13 @@ unsafe fn team_header<'a>(header: *mut u8, max_i: usize, max_j: usize) -> (&'a A
 /// the class `milli_par_tiling` gives `f == 1`), and only when the domain's job range spans at
 /// least two strips per member, so that no member is left idle. Everywhere else, the claim order
 /// is the per-job one.
+///
+/// `PRIVATE_GEMM_X86_STRIP_CLAIM=0` in the environment (read once per process, see [`init`])
+/// turns the strip claim off, so the same binary can be measured both ways.
 #[cfg(feature = "rayon")]
 #[inline]
 fn claims_strips(depth: usize, n_threads0: usize, job_start: usize, job_end: usize, dom_width: usize) -> bool {
-	if depth > 64 || n_threads0 <= 1 || job_start >= job_end {
+	if depth > 64 || n_threads0 <= 1 || job_start >= job_end || !strip_claim_enabled() {
 		return false;
 	}
 	let strips = (job_end - 1) / n_threads0 - job_start / n_threads0 + 1;
