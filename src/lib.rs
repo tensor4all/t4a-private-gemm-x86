@@ -846,18 +846,46 @@ const _: () = {
 
 #[derive(Copy, Clone)]
 struct DomainSlab {
+	/// Start of this domain's share of the job range, in participant units: the job range of a
+	/// domain is `[n * start / n_threads, n * end / n_threads)`. For [`gemm_with_packing`] this is
+	/// the domain's (contiguous) participant range; for [`gemm_team`] it is the prefix count of
+	/// participants in lower-indexed domains, so `end - start` is the domain's width.
 	start: usize,
 	end: usize,
 	packed_lhs: *mut (),
 	packed_rhs: *mut (),
+	/// [`gemm_team`] only (null otherwise): the domain's own 64-byte-aligned header inside its
+	/// storage, holding the domain's job counter (`[0, 64)`) and its LHS/RHS pack flags
+	/// (`[64, 64 + max_i + max_j)`). The header is initialised inside `Fork::run` by the first
+	/// member of the domain to arrive (or by the caller when there are more than
+	/// `MAX_SELF_INIT_DOMAINS` domains), never zero-filled ahead of time.
+	header: *mut u8,
 }
 
 // SAFETY: Each `DomainSlab` holds raw pointers derived from a distinct caller-owned
-// `&mut [MaybeUninit<u8>]` slice. Inside `Fork::run`, only participants in `start..end`
-// access their domain's pointers, coordinated by that domain's `pack_lhs_job` / `pack_rhs_job`
+// `&mut [MaybeUninit<u8>]` slice. Inside `Fork::run`, only the participants of a domain
+// access its pointers, coordinated by that domain's `pack_lhs_job` / `pack_rhs_job`
 // flags and the fork-join barrier.
 unsafe impl Send for DomainSlab {}
 unsafe impl Sync for DomainSlab {}
+
+/// The domain structure of a parallel product: one [`DomainSlab`] per domain, plus, for
+/// [`gemm_team`], the caller's per-participant map (participants of one domain need not be
+/// contiguous). Without `slots`, the slabs' `start..end` are contiguous participant ranges.
+#[derive(Copy, Clone)]
+struct DomainPlan<'a> {
+	slabs: &'a [DomainSlab],
+	slots: Option<&'a [DomainSlot]>,
+}
+
+/// Bytes at the start of each [`gemm_team`] domain's storage reserved for the domain's job
+/// counter (one cache line); its pack flags follow.
+const TEAM_COUNTER_BYTES: usize = CACHE_LINE_BYTES;
+
+/// Up to this many [`gemm_team`] domains, each domain's header is initialised by its own first
+/// arriving member (a readiness byte per domain on the caller's stack); above it the caller
+/// initialises the headers before `Fork::run`.
+const MAX_SELF_INIT_DOMAINS: usize = 256;
 
 #[cfg(feature = "rayon")]
 struct MilliPar<'a> {
@@ -870,6 +898,7 @@ struct MilliPar<'a> {
 	/// else from the allocating fallback in `kernel_with`. Domain `d` owns
 	/// `[d * table_stride .. d * table_stride + max_i]` for LHS and
 	/// `[d * table_stride + max_i .. d * table_stride + max_i + max_j]` for RHS.
+	/// Empty for [`gemm_team`], whose tables live in each domain's header.
 	pack_tables: &'a mut [AtomicU8],
 	max_i: usize,
 	max_j: usize,
@@ -878,7 +907,7 @@ struct MilliPar<'a> {
 	extra_gtids: Option<&'a mut [CachePaddedAtomicUsize]>,
 	/// `None`: single implicit domain `0..n_threads` using the `packed_lhs` / `packed_rhs`
 	/// pointers passed to `call`. `Some`: caller-partitioned L3 domains with disjoint slabs.
-	domains: Option<&'a [DomainSlab]>,
+	domains: Option<DomainPlan<'a>>,
 	pack_lhs: bool,
 	pack_rhs: bool,
 	n_threads: usize,
@@ -897,34 +926,46 @@ impl MilliPar<'_> {
 	}
 
 	fn num_domains(&self) -> usize {
-		self.domains.map_or(1, |d| d.len())
+		self.domains.map_or(1, |d| d.slabs.len())
 	}
 }
 
+/// Participant `participant`'s `(domain index, rank in the domain, domain width)`.
 #[cfg(feature = "rayon")]
 #[inline]
-fn domain_of(domains: Option<&[DomainSlab]>, participant: usize) -> usize {
+fn member_of(domains: Option<DomainPlan<'_>>, n_threads: usize, participant: usize) -> (usize, usize, usize) {
 	match domains {
-		None => 0,
-		Some(domains) if domains.len() == 1 => 0,
-		Some(domains) => domains
-			.binary_search_by(|d| {
-				if participant < d.start {
-					core::cmp::Ordering::Greater
-				} else if participant >= d.end {
-					core::cmp::Ordering::Less
-				} else {
-					core::cmp::Ordering::Equal
-				}
-			})
-			.expect("gemm_with_packing: participant index out of fork width"),
+		None => (0, participant, n_threads),
+		Some(DomainPlan { slots: Some(slots), .. }) => {
+			let s = slots[participant];
+			(s.domain, s.rank, s.width)
+		},
+		Some(DomainPlan { slabs, slots: None }) => {
+			let idx = if slabs.len() == 1 {
+				0
+			} else {
+				slabs
+					.binary_search_by(|d| {
+						if participant < d.start {
+							core::cmp::Ordering::Greater
+						} else if participant >= d.end {
+							core::cmp::Ordering::Less
+						} else {
+							core::cmp::Ordering::Equal
+						}
+					})
+					.expect("gemm_with_packing: participant index out of fork width")
+			};
+			let d = slabs[idx];
+			(idx, participant - d.start, d.end - d.start)
+		},
 	}
 }
 
 #[cfg(feature = "rayon")]
 #[inline]
 fn domain_info(
-	domains: Option<&[DomainSlab]>,
+	domains: Option<DomainPlan<'_>>,
 	n_threads: usize,
 	dom_idx: usize,
 	fallback_lhs: *mut (),
@@ -933,7 +974,7 @@ fn domain_info(
 	match domains {
 		None => (0, n_threads, fallback_lhs, fallback_rhs),
 		Some(domains) => {
-			let d = domains[dom_idx];
+			let d = domains.slabs[dom_idx];
 			(d.start, d.end, d.packed_lhs, d.packed_rhs)
 		},
 	}
@@ -946,6 +987,57 @@ fn domain_tables(pack_tables: &[AtomicU8], table_stride: usize, max_i: usize, ma
 	let lhs = &pack_tables[base..base + max_i];
 	let rhs = &pack_tables[base + max_i..base + max_i + max_j];
 	(lhs, rhs)
+}
+
+/// Write a [`gemm_team`] domain header: the job counter at `start` and `max_i + max_j` zero
+/// pack flags.
+///
+/// # Safety
+///
+/// `header` must be 64-byte aligned and valid for writes of `TEAM_COUNTER_BYTES + max_i + max_j`
+/// bytes, with no live reference into that range.
+#[cfg(feature = "rayon")]
+#[inline]
+unsafe fn init_team_header(header: *mut u8, start: usize, max_i: usize, max_j: usize) {
+	unsafe {
+		header.cast::<AtomicUsize>().write(AtomicUsize::new(start));
+		core::ptr::write_bytes(header.add(TEAM_COUNTER_BYTES), 0, max_i + max_j);
+	}
+}
+
+/// The job counter and the LHS/RHS pack flags in an initialised [`gemm_team`] domain header.
+///
+/// # Safety
+///
+/// `header` must have been initialised by [`init_team_header`] with the same `max_i`, `max_j`,
+/// and stay valid for `'a`.
+#[cfg(feature = "rayon")]
+#[inline]
+unsafe fn team_header<'a>(header: *mut u8, max_i: usize, max_j: usize) -> (&'a AtomicUsize, &'a [AtomicU8], &'a [AtomicU8]) {
+	unsafe {
+		let gtid = &*header.cast::<AtomicUsize>();
+		let flags = header.add(TEAM_COUNTER_BYTES).cast::<AtomicU8>();
+		(
+			gtid,
+			core::slice::from_raw_parts(flags, max_i),
+			core::slice::from_raw_parts(flags.add(max_i), max_j),
+		)
+	}
+}
+
+/// Whether a section claims whole column strips (`n_threads0` consecutive jobs, one strip of the
+/// output) per counter increment instead of one job (#13): only at small depth (`depth <= 64`,
+/// the class `milli_par_tiling` gives `f == 1`), and only when the domain's job range spans at
+/// least two strips per member, so that no member is left idle. Everywhere else, the claim order
+/// is the per-job one.
+#[cfg(feature = "rayon")]
+#[inline]
+fn claims_strips(depth: usize, n_threads0: usize, job_start: usize, job_end: usize, dom_width: usize) -> bool {
+	if depth > 64 || n_threads0 <= 1 || job_start >= job_end {
+		return false;
+	}
+	let strips = (job_end - 1) / n_threads0 - job_start / n_threads0 + 1;
+	strips >= 2 * dom_width
 }
 
 unsafe impl Millikernel for Milli {
@@ -1112,14 +1204,12 @@ unsafe impl Millikernel for MilliPar<'_> {
 
 			if !wide {
 				run_fork(&|j| {
-					let dom_idx = domain_of(domains, j);
+					let (dom_idx, local_j, dom_width) = member_of(domains, n_threads, j);
 					let (start_p, end_p, _, dom_packed_rhs) = domain_info(domains, n_threads, dom_idx, { packed_lhs }.0, { packed_rhs }.0);
 					let (job_start, job_end) = job_bounds(start_p, end_p);
 					if job_start == job_end {
 						return;
 					}
-					let dom_width = end_p - start_p;
-					let local_j = j - start_p;
 					let div = depth / dom_width;
 					let rem = depth % dom_width;
 					let start = local_j * div + local_j.min(rem);
@@ -1159,35 +1249,90 @@ unsafe impl Millikernel for MilliPar<'_> {
 			}
 		}
 
+		let depth = { milli }.0.micro.depth;
+		// The claim granularity of each domain's counter: whole column strips at small depth
+		// (#13), single jobs otherwise. The counter holds a strip index or a job index.
+		let domain_claims_strips = |dom_idx: usize, dom_width: usize| -> (bool, usize, usize) {
+			let (start_p, end_p, _, _) = domain_info(domains, n_threads, dom_idx, { packed_lhs }.0, { packed_rhs }.0);
+			let (job_start, job_end) = job_bounds(start_p, end_p);
+			(claims_strips(depth, n_threads0, job_start, job_end, dom_width), job_start, job_end)
+		};
+		let counter_start = |strips: bool, job_start: usize| if strips { job_start / n_threads0 } else { job_start };
+
+		// `gemm_team`: each domain's counter and pack flags live in the domain's own storage
+		// header. Up to `MAX_SELF_INIT_DOMAINS` domains, the first member of a domain to arrive
+		// in the compute section writes that header (so its page is first touched on the
+		// domain's own node and the caller never writes it); above that, the caller does.
+		let team = domains.is_some_and(|d| !d.slabs[0].header.is_null());
+		let header_ready: [AtomicU8; MAX_SELF_INIT_DOMAINS] = [const { AtomicU8::new(0) }; MAX_SELF_INIT_DOMAINS];
+		let self_init = team && num_domains <= MAX_SELF_INIT_DOMAINS;
+		if team && !self_init {
+			let plan = domains.unwrap();
+			for (dom_idx, slab) in plan.slabs.iter().enumerate() {
+				let dom_width = slab.end - slab.start;
+				let (strips, job_start, _) = domain_claims_strips(dom_idx, dom_width);
+				// SAFETY: `slab.header` is this domain's 64-byte-aligned header, sized by
+				// `gemm_team_scratch` for `TEAM_COUNTER_BYTES + max_i + max_j` bytes, and no
+				// participant is running.
+				unsafe { init_team_header(slab.header, counter_start(strips, job_start), max_i, max_j) };
+			}
+		}
+
 		let mut stack_gtids: [CachePaddedAtomicUsize; MAX_STACK_DOMAINS] =
 			core::array::from_fn(|_| CachePaddedAtomicUsize(AtomicUsize::new(0)));
-		let gtids: &mut [CachePaddedAtomicUsize] = if num_domains <= MAX_STACK_DOMAINS {
+		let gtids: &mut [CachePaddedAtomicUsize] = if team {
+			&mut stack_gtids[..0]
+		} else if num_domains <= MAX_STACK_DOMAINS {
 			&mut stack_gtids[..num_domains]
 		} else {
 			self.extra_gtids.as_deref_mut().expect("extra_gtids required when domains > MAX_STACK_DOMAINS")
 		};
 		for (dom_idx, counter) in gtids.iter_mut().enumerate() {
 			let (start_p, end_p, _, _) = domain_info(domains, n_threads, dom_idx, { packed_lhs }.0, { packed_rhs }.0);
-			let (job_start, _) = job_bounds(start_p, end_p);
-			*counter.0.get_mut() = job_start;
+			let (strips, job_start, _) = domain_claims_strips(dom_idx, end_p - start_p);
+			*counter.0.get_mut() = counter_start(strips, job_start);
 		}
 		let gtids: &[CachePaddedAtomicUsize] = &*gtids;
 		let pack_tables: &[AtomicU8] = &*self.pack_tables;
 
 		run_fork(&|j| {
-			let dom_idx = domain_of(domains, j);
-			let (_, end_p, dom_packed_lhs, dom_packed_rhs) = domain_info(domains, n_threads, dom_idx, { packed_lhs }.0, { packed_rhs }.0);
-			let (_, job_end) = job_bounds(0, end_p);
-			let (pack_lhs_job, pack_rhs_job) = domain_tables(pack_tables, table_stride, max_i, max_j, dom_idx);
-			let gtid = &gtids[dom_idx].0;
+			let (dom_idx, _, dom_width) = member_of(domains, n_threads, j);
+			let (_, _, dom_packed_lhs, dom_packed_rhs) = domain_info(domains, n_threads, dom_idx, { packed_lhs }.0, { packed_rhs }.0);
+			let (strips, job_start, job_end) = domain_claims_strips(dom_idx, dom_width);
+			if job_start >= job_end {
+				return;
+			}
+			let (gtid, pack_lhs_job, pack_rhs_job) = if team {
+				let header = domains.unwrap().slabs[dom_idx].header;
+				if self_init {
+					let ready = &header_ready[dom_idx];
+					if ready.load(Ordering::Acquire) != 2 {
+						if ready.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+							// SAFETY: this member won the domain's initialisation claim, so no
+							// other member reads the header until `ready` is 2; the header is
+							// sized and aligned as `init_team_header` requires.
+							unsafe { init_team_header(header, counter_start(strips, job_start), max_i, max_j) };
+							ready.store(2, Ordering::Release);
+						} else {
+							// The initialising member never waits while it holds the claim, so a
+							// fork that runs its participants one after another never gets here.
+							while ready.load(Ordering::Acquire) != 2 {
+								core::hint::spin_loop();
+							}
+						}
+					}
+				}
+				// SAFETY: the header was initialised above (or by the caller before `run_fork`)
+				// with the same `max_i`, `max_j`, and lives for the whole call.
+				unsafe { team_header(header, max_i, max_j) }
+			} else {
+				let (l, r) = domain_tables(pack_tables, table_stride, max_i, max_j, dom_idx);
+				(&gtids[dom_idx].0, l, r)
+			};
 			let plhs = if pack_lhs_flag { dom_packed_lhs } else { { lhs }.0 as *mut () };
 			let prhs = if pack_rhs_flag { dom_packed_rhs } else { { rhs }.0 as *mut () };
 
-			loop {
-				let tid = gtid.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-				if tid >= job_end {
-					return;
-				}
+			let run_job = |tid: usize| {
 				let milli = { milli }.0;
 
 				// SAFETY: Every `tid` in `0..n` is claimed at most once across all domains and maps
@@ -1220,6 +1365,30 @@ unsafe impl Millikernel for MilliPar<'_> {
 						pos,
 						tall,
 					);
+				}
+			};
+
+			if strips {
+				// One claim takes the domain's part of one column strip: `n_threads0` row-adjacent
+				// jobs run back to back on this member instead of being dealt to concurrent ones.
+				loop {
+					let strip = gtid.fetch_add(1, Ordering::Relaxed);
+					let lo = Ord::max(job_start, strip.saturating_mul(n_threads0));
+					if lo >= job_end {
+						return;
+					}
+					let hi = Ord::min(job_end, (strip + 1) * n_threads0);
+					for tid in lo..hi {
+						run_job(tid);
+					}
+				}
+			} else {
+				loop {
+					let tid = gtid.fetch_add(1, Ordering::Relaxed);
+					if tid >= job_end {
+						return;
+					}
+					run_job(tid);
 				}
 			}
 		});
@@ -1575,6 +1744,59 @@ pub struct PackDomain<'a> {
 	pub storage: &'a mut [core::mem::MaybeUninit<u8>],
 }
 
+/// One participant's L3-domain placement, for [`gemm_team`] (NUMA workspace v1 spec D6; the same
+/// shape as `t4a-gemm`'s `DomainSlot`).
+///
+/// Passed as `&[DomainSlot]` of length `fork.width()`, indexed by participant. Participants of
+/// one domain need not have adjacent indices (for example under a `Spread` placement).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DomainSlot {
+	/// Index into the caller's per-domain storage list (`0..per_domain.len()`).
+	pub domain: usize,
+	/// This participant's rank within its domain (`0..width`), distinct across the domain.
+	pub rank: usize,
+	/// Number of participants in this domain (`>= 1`), the same for every member.
+	pub width: usize,
+}
+
+/// Caller storage that [`gemm_team`] needs, in bytes, as returned by [`gemm_team_scratch`]
+/// (the same shape as `t4a-gemm`'s `TeamScratch`, counted in bytes because this crate takes
+/// `&mut [MaybeUninit<u8>]` storage):
+/// - `per_domain`: one uninitialised buffer per L3 domain, holding the domain's shared packed
+///   LHS and RHS slabs plus the domain's job counter and pack flags (D4/D7);
+/// - `per_member`: one buffer per participant. Always `0` here: this kernel shares both packed
+///   operands inside a domain, so [`gemm_team`] takes no per-member storage.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct TeamScratch {
+	pub per_domain: usize,
+	pub per_member: usize,
+}
+
+impl TeamScratch {
+	/// No storage.
+	pub const EMPTY: Self = Self { per_domain: 0, per_member: 0 };
+
+	/// A requirement large enough for either `self` or `other`.
+	#[inline]
+	pub fn or(self, other: Self) -> Self {
+		Self {
+			per_domain: self.per_domain.max(other.per_domain),
+			per_member: self.per_member.max(other.per_member),
+		}
+	}
+}
+
+/// The storage of a product's L3 domains, as handed to the internal driver.
+enum Domains<'a, 'b> {
+	/// [`gemm_with_packing`]: contiguous participant ranges; job tables in [`MilliScratch`].
+	Ranges(&'a mut [PackDomain<'b>]),
+	/// [`gemm_team`]: a per-participant map; job tables inside each domain's storage.
+	Team {
+		slots: &'a [DomainSlot],
+		storage: &'a mut [&'b mut [core::mem::MaybeUninit<u8>]],
+	},
+}
+
 // The lower update's scratch: per thread, grown on the first call of a shape
 // and reused from then on, so a steady-state call allocates nothing
 // (tensor4all/faer#111). Sized by the caller from the packer's padded extent.
@@ -1797,7 +2019,178 @@ pub unsafe fn gemm_with_packing(
 			Some(fork),
 			Some(scratch),
 			None,
-			Some(domains),
+			Some(Domains::Ranges(domains)),
+		)
+	}
+}
+
+/// Caller storage for [`gemm_team`] on a `nrows x ncols` product of depth `depth` of `dtype`
+/// with `instr` (t4a-private-gemm-x86#37, NUMA workspace v1 spec §5; the same query shape as
+/// `t4a-gemm`'s `gemm_team_scratch`).
+///
+/// `per_domain` is the bytes each domain's storage must hold: the shared packed LHS and RHS
+/// slabs of [`gemm_packing_bytes`] (both orientations, parallel and inline, with page-alignment
+/// padding) plus the domain's job counter and pack flags (`64 + nrows + ncols` bytes) and 63
+/// bytes of cache-line alignment padding, so any `&mut [MaybeUninit<u8>]` of this length
+/// suffices. Small shapes ask only for what their blocking packs; large shapes keep the
+/// L3-bounded blocking of [`gemm_with`]. `per_member` is always `0`.
+///
+/// `max_domain_width` does not change the result for this kernel (each domain's flags are
+/// sized by the shape, not by its width); it is taken so that callers can use one query
+/// signature for every team-driven backend. Returns [`TeamScratch::EMPTY`] when
+/// `nrows == 0 || ncols == 0 || depth == 0`.
+pub fn gemm_team_scratch(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize, max_domain_width: usize) -> TeamScratch {
+	let _ = max_domain_width;
+	let packing = gemm_packing_bytes(dtype, instr, nrows, ncols, depth);
+	if packing == 0 {
+		return TeamScratch::EMPTY;
+	}
+	TeamScratch {
+		per_domain: (CACHE_LINE_BYTES - 1)
+			.saturating_add(TEAM_COUNTER_BYTES)
+			.saturating_add(nrows.saturating_add(ncols))
+			.saturating_add(packing),
+		per_member: 0,
+	}
+}
+
+/// Team-driven parallel GEMM on caller storage (t4a-private-gemm-x86#37, #12, #13; NUMA
+/// workspace v1 spec §5): like [`gemm_with_packing`], but the L3 domains reach the kernel as a
+/// per-participant map (`domains[p]` for participant `p`, D6) rather than contiguous ranges, and
+/// every piece of per-domain state lives in that domain's own storage `per_domain[d]` (D7).
+///
+/// - **Storage.** Each `per_domain[d]` holds domain `d`'s shared packed LHS and RHS slabs and its
+///   job counter and pack flags. The kernel neither allocates nor zero-fills it, and the calling
+///   thread never writes it (up to 256 domains; above that the caller writes each domain's
+///   counter and flags, never its slabs): every byte of `per_domain[d]` is first written by a
+///   participant of domain `d`. When every domain is cut inside one NUMA node, each domain's
+///   memory is therefore first-touched and read on that node, whatever order the [`Fork`] starts
+///   its participants in and however they are spread over the participant indices (#12).
+/// - **Work split.** The output jobs are split over the domains in proportion to their width,
+///   in order of domain index; inside a domain, members claim jobs from the domain's own counter
+///   and pack the domain's slabs cooperatively, as in [`gemm_with_scratch`]. At small depth
+///   (a depth block of at most 64) with at least two output column strips per member, a claim
+///   takes a whole strip instead of one tile (#13).
+/// - **Allocation.** With `per_domain.len() <= 64`, a call performs no heap allocation and no
+///   thread-local packing memory is touched, from the very first call.
+/// - **Results.** The blocking, packing layout, and per-tile arithmetic are those of
+///   [`gemm_with_scratch`], so the output is bit-for-bit the same for any domain map.
+///
+/// When `fork.width() <= 1`, the product runs inline on the calling thread in
+/// `per_domain[domains[0].domain]` without calling [`Fork::run`].
+///
+/// # Safety
+///
+/// The same as [`gemm_with`], plus: the ranks of the members of one domain must be distinct
+/// (checked only with debug assertions).
+///
+/// # Panics
+///
+/// Before writing to `dst`, if:
+/// * `domains.len() != fork.width().max(1)` or `per_domain` is empty;
+/// * a slot names a domain outside `per_domain`, has `width == 0` or `rank >= width`, or a
+///   domain's member count differs from the `width` its members give;
+/// * any `per_domain[d]` is shorter than
+///   [`gemm_team_scratch`]`(dtype, instr, nrows, ncols, depth, _).per_domain`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn gemm_team(
+	dtype: DType,
+	itype: IType,
+
+	instr: InstrSet,
+	nrows: usize,
+	ncols: usize,
+	depth: usize,
+
+	dst: *mut (),
+	dst_rs: isize,
+	dst_cs: isize,
+	dst_row_idx: *const (),
+	dst_col_idx: *const (),
+	dst_kind: DstKind,
+
+	beta: Accum,
+
+	lhs: *const (),
+	lhs_rs: isize,
+	lhs_cs: isize,
+	conj_lhs: bool,
+
+	real_diag: *const (),
+	diag_stride: isize,
+
+	rhs: *const (),
+	rhs_rs: isize,
+	rhs_cs: isize,
+	conj_rhs: bool,
+
+	alpha: *const (),
+
+	fork: &dyn Fork,
+	domains: &[DomainSlot],
+	per_domain: &mut [&mut [core::mem::MaybeUninit<u8>]],
+) {
+	let width = fork.width().max(1);
+	assert_eq!(domains.len(), width, "gemm_team: domains.len() must equal fork.width().max(1)");
+	assert!(!per_domain.is_empty(), "gemm_team: per_domain must not be empty");
+	for (p, slot) in domains.iter().enumerate() {
+		assert!(
+			slot.domain < per_domain.len(),
+			"gemm_team: participant {p} names domain {} outside per_domain ({} domains)",
+			slot.domain,
+			per_domain.len()
+		);
+		assert!(
+			slot.width > 0 && slot.rank < slot.width,
+			"gemm_team: participant {p} has rank {} / width {}",
+			slot.rank,
+			slot.width
+		);
+	}
+	let required = gemm_team_scratch(dtype, instr, nrows, ncols, depth, 0).per_domain;
+	for dom in per_domain.iter() {
+		assert!(
+			dom.len() >= required,
+			"gemm_team: domain storage is shorter than gemm_team_scratch(..).per_domain"
+		);
+	}
+
+	// SAFETY: Caller upholds the `gemm_with` safety contract and distinct ranks; `domains` and
+	// `per_domain` have been checked above (member counts are checked before any write).
+	unsafe {
+		gemm_impl(
+			dtype,
+			itype,
+			instr,
+			nrows,
+			ncols,
+			depth,
+			dst,
+			dst_rs,
+			dst_cs,
+			dst_row_idx,
+			dst_col_idx,
+			dst_kind,
+			beta,
+			lhs,
+			lhs_rs,
+			lhs_cs,
+			conj_lhs,
+			real_diag,
+			diag_stride,
+			rhs,
+			rhs_rs,
+			rhs_cs,
+			conj_rhs,
+			alpha,
+			width,
+			Some(fork),
+			None,
+			None,
+			Some(Domains::Team {
+				slots: domains,
+				storage: per_domain,
+			}),
 		)
 	}
 }
@@ -2003,7 +2396,7 @@ unsafe fn gemm_impl(
 	fork: Option<&dyn Fork>,
 	mut scratch: Option<MilliScratch<'_>>,
 	stack: Option<&mut [core::mem::MaybeUninit<u8>]>,
-	domains: Option<&mut [PackDomain<'_>]>,
+	domains: Option<Domains<'_, '_>>,
 ) {
 	let (sizeof, cplx) = dtype_layout(dtype);
 	let mut lhs_rs = lhs_rs * sizeof as isize;
@@ -2106,7 +2499,7 @@ unsafe fn gemm_impl(
 	// (`gemm_with_packing`), from the caller's stack (`gemm_with_stack`), or lazily grown in
 	// this thread's `MEM`. All three hand the drivers the same capacities, so the blocking and
 	// the result are the same.
-	let mut run = |mem: &mut [core::mem::MaybeUninit<Page>], domain_slabs: Option<&[DomainSlab]>| {
+	let mut run = |mem: &mut [core::mem::MaybeUninit<Page>], domain_slabs: Option<DomainPlan<'_>>| {
 		let (packed_lhs, packed_rhs) = if domain_slabs.is_some() {
 			(&mut [][..], &mut [][..])
 		} else {
@@ -2317,15 +2710,15 @@ unsafe fn gemm_impl(
 
 					let packed_lhs_ptr = if !pack_lhs {
 						lhs as *mut ()
-					} else if let Some(slabs) = domain_slabs {
-						slabs[0].packed_lhs
+					} else if let Some(plan) = domain_slabs {
+						plan.slabs[0].packed_lhs
 					} else {
 						packed_lhs.as_mut_ptr() as *mut ()
 					};
 					let packed_rhs_ptr = if !pack_rhs {
 						rhs as *mut ()
-					} else if let Some(slabs) = domain_slabs {
-						slabs[0].packed_rhs
+					} else if let Some(plan) = domain_slabs {
+						plan.slabs[0].packed_rhs
 					} else {
 						packed_rhs.as_mut_ptr() as *mut ()
 					};
@@ -2389,44 +2782,116 @@ unsafe fn gemm_impl(
 	let needed_pages = lhs_size + rhs_size;
 
 	if let Some(domains) = domains {
-		if cfg!(feature = "rayon") && n_threads > 1 {
-			let mut stack_slabs = [DomainSlab {
-				start: 0,
-				end: 0,
-				packed_lhs: null_mut(),
-				packed_rhs: null_mut(),
-			}; MAX_STACK_DOMAINS];
-			let mut heap_slabs = Vec::new();
-			let slabs: &mut [DomainSlab] = if domains.len() <= MAX_STACK_DOMAINS {
-				&mut stack_slabs[..domains.len()]
-			} else {
-				heap_slabs.resize(
-					domains.len(),
-					DomainSlab {
-						start: 0,
-						end: 0,
-						packed_lhs: null_mut(),
-						packed_rhs: null_mut(),
-					},
-				);
-				heap_slabs.as_mut_slice()
-			};
-			for (slot, dom) in slabs.iter_mut().zip(domains.iter_mut()) {
-				let pages = stack_pages(dom.storage, needed_pages)
-					.expect("gemm_with_packing: domain storage is shorter than gemm_packing_bytes");
-				let (dom_lhs, dom_rhs) = pages.split_at_mut(lhs_size);
-				*slot = DomainSlab {
-					start: dom.participants.start,
-					end: dom.participants.end,
-					packed_lhs: dom_lhs.as_mut_ptr().cast(),
-					packed_rhs: dom_rhs.as_mut_ptr().cast(),
-				};
-			}
-			run(&mut [], Some(slabs));
-		} else {
-			let pages = stack_pages(domains[0].storage, needed_pages)
-				.expect("gemm_with_packing: domain storage is shorter than gemm_packing_bytes");
-			run(pages, None);
+		const EMPTY_SLAB: DomainSlab = DomainSlab {
+			start: 0,
+			end: 0,
+			packed_lhs: null_mut(),
+			packed_rhs: null_mut(),
+			header: null_mut(),
+		};
+		match domains {
+			Domains::Ranges(domains) => {
+				if cfg!(feature = "rayon") && n_threads > 1 {
+					let mut stack_slabs = [EMPTY_SLAB; MAX_STACK_DOMAINS];
+					let mut heap_slabs = Vec::new();
+					let slabs: &mut [DomainSlab] = if domains.len() <= MAX_STACK_DOMAINS {
+						&mut stack_slabs[..domains.len()]
+					} else {
+						heap_slabs.resize(domains.len(), EMPTY_SLAB);
+						heap_slabs.as_mut_slice()
+					};
+					for (slot, dom) in slabs.iter_mut().zip(domains.iter_mut()) {
+						let pages = stack_pages(dom.storage, needed_pages)
+							.expect("gemm_with_packing: domain storage is shorter than gemm_packing_bytes");
+						let (dom_lhs, dom_rhs) = pages.split_at_mut(lhs_size);
+						*slot = DomainSlab {
+							start: dom.participants.start,
+							end: dom.participants.end,
+							packed_lhs: dom_lhs.as_mut_ptr().cast(),
+							packed_rhs: dom_rhs.as_mut_ptr().cast(),
+							header: null_mut(),
+						};
+					}
+					run(&mut [], Some(DomainPlan { slabs, slots: None }));
+				} else {
+					let pages = stack_pages(domains[0].storage, needed_pages)
+						.expect("gemm_with_packing: domain storage is shorter than gemm_packing_bytes");
+					run(pages, None);
+				}
+			},
+			Domains::Team { slots, storage } => {
+				// `TEAM_COUNTER_BYTES + nrows + ncols` bytes of header (the job counter and at
+				// most one pack flag per row and per column, in either orientation) at the first
+				// 64-byte boundary, then the packing pages.
+				let header_bytes = TEAM_COUNTER_BYTES + nrows + ncols;
+				fn carve(
+					dom: &mut [core::mem::MaybeUninit<u8>],
+					header_bytes: usize,
+					needed_pages: usize,
+				) -> (*mut u8, &mut [core::mem::MaybeUninit<Page>]) {
+					let skip = dom.as_mut_ptr().align_offset(CACHE_LINE_BYTES);
+					assert!(
+						skip <= dom.len() && dom.len() - skip >= header_bytes,
+						"gemm_team: domain storage is shorter than gemm_team_scratch(..).per_domain"
+					);
+					let (head, rest) = dom.split_at_mut(skip + header_bytes);
+					let header = head[skip..].as_mut_ptr().cast::<u8>();
+					let pages = stack_pages(rest, needed_pages).expect("gemm_team: domain storage is shorter than gemm_team_scratch(..).per_domain");
+					(header, pages)
+				}
+				if cfg!(feature = "rayon") && n_threads > 1 {
+					let mut stack_slabs = [EMPTY_SLAB; MAX_STACK_DOMAINS];
+					let mut heap_slabs = Vec::new();
+					let slabs: &mut [DomainSlab] = if storage.len() <= MAX_STACK_DOMAINS {
+						&mut stack_slabs[..storage.len()]
+					} else {
+						heap_slabs.resize(storage.len(), EMPTY_SLAB);
+						heap_slabs.as_mut_slice()
+					};
+					// Count each domain's members (in `end`), check them against every member's
+					// `width`, then lay the domains' job shares out by domain index, in
+					// proportion to width.
+					for slot in slots {
+						slabs[slot.domain].end += 1;
+					}
+					for (p, slot) in slots.iter().enumerate() {
+						assert_eq!(
+							slabs[slot.domain].end, slot.width,
+							"gemm_team: participant {p} says domain {} has width {}, but it has {} participants",
+							slot.domain, slot.width, slabs[slot.domain].end
+						);
+					}
+					#[cfg(debug_assertions)]
+					for (p, a) in slots.iter().enumerate() {
+						for (q, b) in slots.iter().enumerate().skip(p + 1) {
+							debug_assert!(
+								a.domain != b.domain || a.rank != b.rank,
+								"gemm_team: participants {p} and {q} share rank {} in domain {}",
+								a.rank, a.domain
+							);
+						}
+					}
+					let mut acc = 0usize;
+					for (slab, dom) in slabs.iter_mut().zip(storage.iter_mut()) {
+						let count = slab.end;
+						let (header, pages) = carve(dom, header_bytes, needed_pages);
+						let (dom_lhs, dom_rhs) = pages.split_at_mut(lhs_size);
+						*slab = DomainSlab {
+							start: acc,
+							end: acc + count,
+							packed_lhs: dom_lhs.as_mut_ptr().cast(),
+							packed_rhs: dom_rhs.as_mut_ptr().cast(),
+							header,
+						};
+						acc += count;
+					}
+					debug_assert_eq!(acc, n_threads);
+					run(&mut [], Some(DomainPlan { slabs, slots: Some(slots) }));
+				} else {
+					let (_, pages) = carve(&mut *storage[slots[0].domain], header_bytes, needed_pages);
+					run(pages, None);
+				}
+			},
 		}
 		return;
 	}
@@ -2893,7 +3358,7 @@ unsafe fn kernel_with(
 	n_threads: usize,
 	fork: Option<&dyn Fork>,
 	scratch: Option<&mut MilliScratch<'_>>,
-	domain_slabs: Option<&[DomainSlab]>,
+	domain_slabs: Option<DomainPlan<'_>>,
 	pack_lhs: bool,
 	pack_rhs: bool,
 	microkernel: &[unsafe extern "C" fn()],
@@ -2941,7 +3406,9 @@ unsafe fn kernel_with(
 			#[cfg(feature = "rayon")]
 			if n_threads > 1 {
 				par = {
-					let num_domains = domain_slabs.map_or(1, |s| s.len());
+					let num_domains = domain_slabs.map_or(1, |s| s.slabs.len());
+					// `gemm_team` keeps every domain's tables and counter in that domain's storage.
+					let team = domain_slabs.is_some_and(|d| !d.slabs[0].header.is_null());
 					let leaf_max_rows = row_chunk
 						.iter()
 						.take(row_chunk.len().saturating_sub(1))
@@ -2960,12 +3427,14 @@ unsafe fn kernel_with(
 					} else {
 						per_domain.div_ceil(CACHE_LINE_BYTES) * CACHE_LINE_BYTES
 					};
-					let tables_bytes = num_domains * table_stride;
-					let need_extra_gtids = num_domains > MAX_STACK_DOMAINS;
+					let tables_bytes = if team { 0 } else { num_domains * table_stride };
+					let need_extra_gtids = !team && num_domains > MAX_STACK_DOMAINS;
 					let gtids_bytes = if need_extra_gtids { num_domains * CACHE_LINE_BYTES } else { 0 };
 
 					let (pack_tables, extra_gtids): (&mut [AtomicU8], Option<&mut [CachePaddedAtomicUsize]>) =
-						if let Some(s) = scratch {
+						if team {
+							(&mut [][..], None)
+						} else if let Some(s) = scratch {
 							let skip = if num_domains <= 1 {
 								0
 							} else {
