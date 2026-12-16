@@ -779,6 +779,103 @@ fn two_domains_page_touch_isolation_and_read_poison() {
 	}
 }
 
+/// One domain's packing slab is reused across products of that domain (no per-product
+/// allocation or aliasing), and remains isolated from the other domain's slab.
+#[test]
+fn slabs_are_reused_across_products_and_not_aliased() {
+	let shapes = [(128, 128, 64), (64, 160, 48), (96, 96, 96)];
+	let fork = SeqFork(4);
+	let ranges = [0..2, 2..4];
+	for instr in instrs() {
+		let dtype = DType::F64;
+		let slab_bytes = shapes
+			.iter()
+			.map(|&(m, n, k)| gemm_packing_bytes(dtype, instr, m, n, k))
+			.max()
+			.unwrap();
+		let scratch_bytes = shapes
+			.iter()
+			.map(|&(m, n, _k)| MilliScratch::required_for_domains(m, n, 2))
+			.max()
+			.unwrap();
+		let mut slab0 = GuardedSlab::new(slab_bytes, 0xA5);
+		let mut slab1 = GuardedSlab::new(slab_bytes, 0x5A);
+		let mut scratch_slab = GuardedSlab::new(scratch_bytes, 0xCC);
+		for (m, n, k) in shapes {
+			let c = Case {
+				m,
+				n,
+				k,
+				dst_row_major: false,
+				lhs_row_major: false,
+				kind: DstKind::Full,
+				beta: Accum::Replace,
+				conj_lhs: false,
+				conj_rhs: false,
+			};
+			let want = run_scratch(dtype, instr, c, &fork);
+			let mut ops = Operands::new(dtype, c);
+			let (drs, dcs, lrs, lcs, rrs, rcs) = strides(c);
+			{
+				let mut domains = [
+					PackDomain {
+						participants: ranges[0].clone(),
+						storage: slab0.payload_uninit_mut(),
+					},
+					PackDomain {
+						participants: ranges[1].clone(),
+						storage: slab1.payload_uninit_mut(),
+					},
+				];
+				// SAFETY: `ops` buffers match `c`; `domains` partitions `0..4` with disjoint,
+				// sufficiently long slabs reused from the previous product.
+				unsafe {
+					gemm_with_packing(
+						dtype,
+						IType::U64,
+						instr,
+						m,
+						n,
+						k,
+						ops.dst.ptr_mut(),
+						drs,
+						dcs,
+						std::ptr::null(),
+						std::ptr::null(),
+						c.kind,
+						c.beta,
+						ops.lhs.ptr(),
+						lrs,
+						lcs,
+						false,
+						std::ptr::null(),
+						0,
+						ops.rhs.ptr(),
+						rrs,
+						rcs,
+						false,
+						ops.alpha.ptr(),
+						&fork,
+						MilliScratch::from_uninit(scratch_slab.payload_uninit_mut()),
+						&mut domains,
+					);
+				}
+			}
+			assert!(ops.dst.words == want, "reused-slab mismatch: {instr:?} {m}x{n}x{k}");
+			slab0.check_canaries("reused slab0");
+			slab1.check_canaries("reused slab1");
+			scratch_slab.check_canaries("reused scratch");
+			// Dirty both slabs before the next product so stale bytes cannot mask a missing write.
+			// SAFETY: The previous call finished; no participant is active.
+			unsafe {
+				std::ptr::write_bytes(slab0.payload_mut_ptr(), 0xFF, slab_bytes);
+				std::ptr::write_bytes(slab1.payload_mut_ptr(), 0xFF, slab_bytes);
+				std::ptr::write_bytes(scratch_slab.payload_mut_ptr(), 0xFF, scratch_bytes);
+			}
+		}
+	}
+}
+
 /// Shape-dependent sizing: `64 x 64 x 64` is well under one L3 (in fact under 128 KiB),
 /// empty shapes return `0`, and huge shapes stay bounded at L3 blocking rather than growing
 /// proportionally to `m * k`.

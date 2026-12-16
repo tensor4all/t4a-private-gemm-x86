@@ -1,11 +1,11 @@
-//! `gemm_stack_bound` (#47): a monotone upper bound on `gemm_stack_bytes`.
+//! `gemm_stack_bytes` / `gemm_stack_bound` (#37, #47): monotone, shape-dependent stack sizing.
 //!
 //! On a grid of shapes, for all 4 dtypes and both instruction sets (the queries only compute
 //! sizes, so an instruction set the host lacks is still checked):
-//! - the bound at a grid point is at least `gemm_stack_bytes` at every grid point below it in
-//!   all three dimensions (a 3-D running maximum of the exact query);
-//! - the bound never decreases along any of the three dimensions;
-//! - the shapes #47 reported as non-monotone are covered by the bound of the larger shape.
+//! - `gemm_stack_bytes` never decreases along any of the three dimensions;
+//! - `gemm_stack_bound` equals `gemm_stack_bytes` and covers every smaller shape;
+//! - the shapes #47 reported as non-monotone are monotone now, and one stack sized by the larger
+//!   shape serves `gemm_with_stack` for the smaller one.
 //!
 //! The grid samples where the blocking changes (small sizes, the AVX2 gate thresholds 24/32,
 //! the neighbours of the 512 depth block, of every power of two from 64 to 2^17 and of the #47
@@ -51,7 +51,7 @@ fn depths() -> Vec<usize> {
 }
 
 #[test]
-fn bound_covers_every_smaller_grid_shape_and_never_decreases() {
+fn monotone_queries_cover_smaller_grid_shape_and_never_decrease() {
 	let ms = dims();
 	let ks = depths();
 	let (nm, nk) = (ms.len(), ks.len());
@@ -79,7 +79,7 @@ fn bound_covers_every_smaller_grid_shape_and_never_decreases() {
 						let b = gemm_stack_bound(dtype, instr, ms[i], ms[j], ks[l]);
 						assert!(
 							b >= r,
-							"{dtype:?} {instr:?} {}x{}x{}: bound {b} < max exact {r} over smaller shapes",
+							"{dtype:?} {instr:?} {}x{}x{}: query {b} < max query {r} over smaller shapes",
 							ms[i],
 							ms[j],
 							ks[l]
@@ -122,7 +122,7 @@ fn bound_covers_every_smaller_grid_shape_and_never_decreases() {
 				}
 			}
 			println!(
-				"{dtype:?} {instr:?}: grid {nm}x{nm}x{nk}, largest bound / running-max ratio {:.2} at {:?}",
+				"{dtype:?} {instr:?}: grid {nm}x{nm}x{nk}, largest query / running-max ratio {:.2} at {:?}",
 				worst.0, worst.1
 			);
 		}
@@ -131,7 +131,7 @@ fn bound_covers_every_smaller_grid_shape_and_never_decreases() {
 
 #[test]
 fn bound_covers_the_non_monotone_pairs_of_issue_47() {
-	// (smaller, larger) shapes from #47, where the exact query of the larger is the smaller one.
+	// (smaller, larger) shapes from #47, where the old exact query of the larger was the smaller one.
 	let pairs: [((usize, usize, usize), (usize, usize, usize)); 4] = [
 		((64, 64, 513), (64, 64, 514)),
 		((100, 100, 257), (100, 100, 1023)),
@@ -175,9 +175,35 @@ fn small_shapes_stay_small_and_zero_shapes_ask_nothing() {
 	}
 }
 
-/// The #47 failure mode, run: one stack sized by the bound of the largest product serves
-/// `gemm_with_stack` for a smaller product whose exact request is larger, and the result is
-/// bit-for-bit that of `gemm` on one thread. f64 on every instruction set the host has.
+/// The shapes named in #47 are monotone in `gemm_stack_bytes` itself, and the #37 small shape
+/// stays below one L2.
+#[test]
+fn issue_shapes_are_monotone() {
+	let pairs: [((usize, usize, usize), (usize, usize, usize)); 4] = [
+		((64, 64, 513), (64, 64, 514)),
+		((100, 100, 257), (100, 100, 1023)),
+		((4080, 4080, 512), (4088, 4088, 512)),
+		((2049, 4096, 511), (4096, 4096, 511)),
+	];
+	for dtype in DTYPES {
+		for instr in INSTRS {
+			for ((m0, n0, k0), (m1, n1, k1)) in pairs {
+				let small = gemm_stack_bytes(dtype, instr, m0, n0, k0);
+				let big = gemm_stack_bytes(dtype, instr, m1, n1, k1);
+				assert!(
+					big >= small,
+					"{dtype:?} {instr:?}: gemm_stack_bytes({m1}x{n1}x{k1})={big} < gemm_stack_bytes({m0}x{n0}x{k0})={small}"
+				);
+			}
+			let small = gemm_stack_bytes(dtype, instr, 64, 64, 64);
+			assert!(small > 0 && small < 128 * 1024, "{dtype:?} {instr:?}: 64^3 = {small}");
+		}
+	}
+}
+
+/// The #47 failure mode, run: one stack sized by the largest product serves `gemm_with_stack`
+/// for every smaller product, and the result is bit-for-bit that of `gemm` on one thread. f64 on
+/// every instruction set the host has.
 #[test]
 fn one_bound_sized_stack_serves_every_smaller_product() {
 	let mut instrs = Vec::new();
