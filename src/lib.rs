@@ -3339,8 +3339,9 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 	// Rows: the outermost level has a zero packed stride, so `packed_extent_bytes` covers
 	// `min(m, row_chunk[0])` rows, rounded up to `mr` (every chunk is a multiple of the next,
 	// down to `mr`, and `simd_len` divides `mr`). `row_chunk[0]` is `m` itself up to `l3_r / 2`
-	// rows and otherwise at most `max(l3_r / 2 rounded up to row_chunk[1], 2 row_chunk[1])`,
-	// where `row_chunk[1]` does not depend on `m`. The small column-major path packs `m < l2_r`
+	// rows and otherwise at most `max(l3_r / 2 rounded up to row_chunk[1], 2 row_chunk[1])`;
+	// each following level whose chunk exceeds `l3_r / 2` also has a zero stride and caps the
+	// rows at its chunk. `row_chunk[1..]` does not depend on `m`. The small column-major path packs `m < l2_r`
 	// rows rounded up to `simd_len`. The packed rhs is the same with columns, and exists only
 	// for a tall product (`m >= l3_r` and `3 n <= 2 m`).
 	let kc_max = k.min(DEPTH_BLOCK);
@@ -3352,11 +3353,23 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 		let l3_r = l3 / 64 / f;
 		for &(mr, nr, _) in &geometries {
 			let (row_chunk, col_chunk, _, _) = plan_chunks(1, 1, kc, sizeof, mr, nr, l2_r, l3_r, false);
-			let cap = |c1: usize| (l3_r / 2).max(c1.saturating_mul(2)).max((l3_r / 2).next_multiple_of(c1));
-			let rows = a.min(cap(row_chunk[1]).max(l2_r)).next_multiple_of(mr);
+			let cap = |chunk: &[usize; 5]| {
+				let c1 = chunk[1];
+				let mut cap = (l3_r / 2).max(c1.saturating_mul(2)).max((l3_r / 2).next_multiple_of(c1));
+				// Levels with a zero packed stride (chunk above `l3_r / 2`) only narrow the
+				// extent passed down to the first level that has a stride.
+				for &c in &chunk[1..4] {
+					if c <= l3_r / 2 {
+						break;
+					}
+					cap = cap.min(c);
+				}
+				cap
+			};
+			let rows = a.min(cap(&row_chunk).max(l2_r)).next_multiple_of(mr);
 			lhs_bytes = lhs_bytes.max(rows.saturating_mul(kc).saturating_mul(sizeof));
 			if a >= l3_r {
-				let cols = b.min(2 * a / 3).min(cap(col_chunk[1])).next_multiple_of(nr);
+				let cols = b.min(2 * a / 3).min(cap(&col_chunk)).next_multiple_of(nr);
 				rhs_bytes = rhs_bytes.max(cols.saturating_mul(kc).saturating_mul(sizeof));
 			}
 		}
@@ -3382,8 +3395,11 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 				// only when the depth block exceeds `kc_a`, i.e. for `depth > KA`.
 				let ka = (l1 / l1_div * 2 / 3 / 16 * 16).max(16);
 				let split = k.min(DEPTH_BLOCK) > ka.min(k);
-				let a_elems = (l2 / 2)
-					.saturating_add(if split { a.next_multiple_of(mr_a).saturating_mul(b.next_multiple_of(6)) } else { 0 });
+				let a_elems = (l2 / 2).saturating_add(if split {
+					a.next_multiple_of(mr_a).saturating_mul(b.next_multiple_of(6))
+				} else {
+					0
+				});
 				let b_elems = b.next_multiple_of(6).saturating_mul(ka.min(k));
 				lhs_bytes = lhs_bytes.max(a_elems.saturating_mul(sizeof).min(cap_lhs_bytes));
 				rhs_bytes = rhs_bytes.max(b_elems.saturating_mul(sizeof).min(cap_rhs_bytes));
