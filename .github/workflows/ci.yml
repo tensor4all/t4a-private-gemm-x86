@@ -41,6 +41,10 @@ jobs:
         run: |
           cargo test --profile ci --test packing_domains -- --nocapture
           cargo test --profile ci --test packing_alloc -- --nocapture --test-threads=1
+      - name: Team-driven GEMM on a per-participant domain map (#37, #12, #13)
+        # bit-for-bit against gemm_with_scratch, per-domain first touch on a recording Fork,
+        # small-depth strip claim covering every tile once, sizing and malformed-map panics
+        run: cargo test --profile ci --test team_gemm -- --nocapture
       - name: A window of a product rounds as the whole product (#24)
         # Both instruction sets the runner has, with a skip line for each it lacks: the f64
         # AVX-512 kernel choice (`nrows > 48`) runs only on an AVX-512 runner.

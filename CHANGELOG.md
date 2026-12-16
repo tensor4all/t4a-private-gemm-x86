@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+- #37: Added `gemm_team` / `gemm_team_scratch` with `DomainSlot` and `TeamScratch` (the same shape as `t4a-gemm`'s team entry). Domains arrive as a per-participant map, so members of one domain need not have adjacent indices. Each domain's job counter and pack flags now live in that domain's own storage next to its packed slabs. The entry makes no allocation for up to 64 domains, and `per_member` is always 0.
+- #12: With `gemm_team`, every byte of a domain's storage is first written by a member of that domain, never by the calling thread (for up to 256 domains), so a domain cut inside one NUMA node keeps its packed slabs, flags and counter on that node, whatever order the fork starts its members in. The default `gemm_with` path, which uses the thread-local `MEM`, is unchanged.
+- #13 (item 1): At small depth (depth block <= 64), when a domain's job range has at least two column strips per member, members now claim a whole column strip per counter increment. This applies to every parallel entry. `PRIVATE_GEMM_X86_STRIP_CLAIM=0` turns it off for same-binary A/B runs.
+- Not measured: none of the above has a performance measurement yet. The multi-node acceptance runs (#37, #12) and the small-depth width sweep (#13) are pending on a NUMA host.
+
 ## [0.1.33] - 2026-12-16
 
 - Republish of the 0.1.32 content (#42, #43, #40) with `[package.metadata.release] target = "x86_64-unknown-linux-gnu"`, so the crates.io archive is built for x86-64 (0.1.32 never reached crates.io).
