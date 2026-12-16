@@ -758,6 +758,7 @@ dependencies = [
  "defer",
  "gemm",
  "interpol",
+ "libc",
  "num_cpus",
  "rand",
  "raw-cpuid",
