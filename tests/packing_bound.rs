@@ -1,6 +1,6 @@
-//! `gemm_packing_bound` and `gemm_team_scratch_bound` (#37, #47): monotone upper bounds on the
-//! parallel-path size queries `gemm_packing_bytes` and `gemm_team_scratch(..).per_domain`, so a
-//! caller can size one storage per domain for many products.
+//! `gemm_packing_bytes` / `gemm_packing_bound` and `gemm_team_scratch_bound` (#37, #47):
+//! monotone upper bounds for the parallel and team size queries, so a caller can size one
+//! storage per domain for many products.
 //!
 //! On the same kind of grid as `tests/stack_bound.rs`, for all 4 dtypes and both instruction sets
 //! (size queries only, so an instruction set the host lacks is still checked):
