@@ -117,13 +117,14 @@ mod packed_avx2_f32;
 /// it. A program that would rather pay it at start-up than inside its first parallel region
 /// calls this first; nothing else has to call it.
 ///
-/// It also reads the `PRIVATE_GEMM_X86_STRIP_CLAIM` switch (#13) once, so the first parallel
-/// product does not read the environment (which allocates) either.
+/// It also reads the `PRIVATE_GEMM_X86_STRIP_CLAIM` (#13) and `PRIVATE_GEMM_X86_NUMA` switches
+/// once, so the first parallel product does not read the environment (which allocates) either.
 #[inline]
 pub fn init() {
 	cache::init();
 	#[cfg(feature = "rayon")]
 	strip_claim_enabled();
+	numa_placement_enabled();
 }
 
 /// Whether the small-depth strip claim (#13) is on: unless `PRIVATE_GEMM_X86_STRIP_CLAIM=0` was in
@@ -132,6 +133,295 @@ pub fn init() {
 fn strip_claim_enabled() -> bool {
 	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 	*ENABLED.get_or_init(|| std::env::var_os("PRIVATE_GEMM_X86_STRIP_CLAIM").is_none_or(|v| v != "0"))
+}
+
+/// The largest NUMA node id the placement bitsets represent.
+const NUMA_MAX_NODES: usize = 1024;
+const NUMA_MASK_WORDS: usize = NUMA_MAX_NODES / 64;
+/// The stripe size used for first touch: one transparent huge page on Linux/x86-64.
+const NUMA_STRIPE_BYTES: usize = 2 * 1024 * 1024;
+const NUMA_PAGE_BYTES: usize = 4096;
+
+/// Stripe `stripe` belongs to `nodes[stripe % nodes.len()]`. `nodes` is the sorted ascending list
+/// of the fork's distinct NUMA node ids, so the choice is deterministic and independent of the
+/// order in which the fork starts its members.
+#[inline]
+fn numa_stripe_node(stripe: usize, nodes: &[u32]) -> u32 {
+	nodes[stripe % nodes.len()]
+}
+
+/// Linux `mbind(2)` treats `maxnode` as one past the highest node id plus one more: the kernel
+/// decrements it before reading the bitset, so node id `n` requires `maxnode >= n + 2` (verified
+/// against the kernel syscall: with node 0 set, `maxnode = 1` is `EINVAL`, `maxnode = 2` succeeds).
+#[inline]
+fn mbind_maxnode(max_node: usize) -> usize {
+	max_node.saturating_add(2)
+}
+
+/// Collect the set bits of `mask` as ascending node ids in `out`; returns how many were written.
+fn numa_collect_nodes(mask: &[u64; NUMA_MASK_WORDS], out: &mut [u32]) -> usize {
+	let mut n = 0;
+	for (word_idx, &word) in mask.iter().enumerate() {
+		let mut bits = word;
+		while bits != 0 {
+			let bit = bits.trailing_zeros() as usize;
+			let id = word_idx * 64 + bit;
+			if id < NUMA_MAX_NODES && n < out.len() {
+				out[n] = id as u32;
+				n += 1;
+			}
+			bits &= bits - 1;
+		}
+	}
+	n
+}
+
+/// Whether deterministic NUMA placement of the thread-local packing buffer is active: only on
+/// Linux hosts with more than one NUMA node, unless `PRIVATE_GEMM_X86_NUMA=0` was in the
+/// environment at the first call in this process. Off Linux and on a single-node host this is
+/// false and the packing buffer behaves exactly as before.
+fn numa_placement_enabled() -> bool {
+	static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*ENABLED.get_or_init(|| {
+		if std::env::var_os("PRIVATE_GEMM_X86_NUMA").is_some_and(|v| v == "0") {
+			return false;
+		}
+		#[cfg(target_os = "linux")]
+		{
+			linux_numa_multi_node_host()
+		}
+		#[cfg(not(target_os = "linux"))]
+		{
+			false
+		}
+	})
+}
+
+#[cfg(target_os = "linux")]
+fn linux_numa_multi_node_host() -> bool {
+	// `/sys/devices/system/node` lists one `nodeN` directory per online NUMA node.
+	let Ok(entries) = std::fs::read_dir("/sys/devices/system/node") else {
+		return false;
+	};
+	let mut count = 0usize;
+	for entry in entries.flatten() {
+		let name = entry.file_name();
+		let Some(name) = name.to_str() else {
+			continue;
+		};
+		let Some(rest) = name.strip_prefix("node") else {
+			continue;
+		};
+		if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+			count += 1;
+		}
+	}
+	count > 1
+}
+
+/// The NUMA node the calling thread is running on, or `None` when the kernel cannot tell us.
+#[cfg(target_os = "linux")]
+#[inline]
+fn linux_numa_current_node() -> Option<u32> {
+	let mut cpu: libc::c_uint = 0;
+	let mut node: libc::c_uint = 0;
+	// SAFETY: `getcpu` writes through the two valid pointers; the third argument is an optional
+	// cache pointer and may be null. It reads nothing from user memory.
+	let rc = unsafe {
+		libc::syscall(
+			libc::SYS_getcpu,
+			&mut cpu as *mut libc::c_uint,
+			&mut node as *mut libc::c_uint,
+			core::ptr::null_mut::<libc::c_void>(),
+		)
+	};
+	if rc == 0 && (node as usize) < NUMA_MAX_NODES {
+		Some(node)
+	} else {
+		None
+	}
+}
+
+#[cfg(target_os = "linux")]
+const MPOL_MF_MOVE: libc::c_ulong = 1 << 1;
+
+/// Best-effort reset after an attempted bind, including one that may have changed policy only
+/// partially. The mapping is unmapped regardless of the reset result.
+#[cfg(target_os = "linux")]
+fn reset_numa_policy(ptr: *mut u8, bytes: usize) {
+	// SAFETY: `ptr`/`bytes` are the live page-aligned range previously bound; MPOL_DEFAULT takes
+	// no nodemask (`null`, `maxnode = 0`).
+	unsafe {
+		libc::syscall(
+			libc::SYS_mbind,
+			ptr as *mut libc::c_void,
+			bytes as libc::c_ulong,
+			0 as libc::c_ulong,
+			core::ptr::null::<libc::c_ulong>(),
+			0 as libc::c_ulong,
+			0 as libc::c_ulong,
+		);
+	}
+}
+
+/// Place the calling thread's packing buffer on the NUMA nodes the fork's participants run on,
+/// deterministically: the distinct participant nodes are sorted ascending; fresh pages are
+/// first-touched in 2 MiB stripes owned by that list (`stripe s -> nodes[s % n]`), existing pages
+/// are moved to their stripe's node with `move_pages`, and the range is bound to the fork's nodes
+/// with `mbind(MPOL_BIND | MPOL_MF_MOVE)`. Use ordinary page-aligned storage when placement is
+/// disabled. When discovery or a syscall fails, placement may be partial or unchanged.
+fn place_packing_for_fork(storage: &mut AlignedMem, pages: usize, fork: Option<&dyn Fork>, n_threads: usize) {
+	let _ = (fork, n_threads);
+	#[cfg(target_os = "linux")]
+	if let Some(fork) = fork.filter(|_| n_threads > 1 && pages != 0 && numa_placement_enabled()) {
+		storage.ensure_numa_aligned(pages);
+		linux_numa_place(storage, pages, fork);
+		return;
+	}
+	storage.ensure_pages(pages);
+}
+
+#[cfg(target_os = "linux")]
+fn linux_numa_place(storage: &mut AlignedMem, pages: usize, fork: &dyn Fork) {
+	use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
+
+	// One extra fork run records which distinct NUMA nodes the participants are on. Each
+	// participant only sets its own node bit, so the resulting set is independent of arrival
+	// order; `numa_collect_nodes` sorts it. Any participant whose node cannot be read or does not
+	// fit the bitset aborts the placement instead of homing on a partial node set.
+	let found: [AtomicU64; NUMA_MASK_WORDS] = core::array::from_fn(|_| AtomicU64::new(0));
+	let discovery_ok = AtomicBool::new(true);
+	fork.run(&|_j| match linux_numa_current_node() {
+		Some(node) if (node as usize) < NUMA_MAX_NODES => {
+			found[node as usize / 64].fetch_or(1u64 << (node as usize % 64), Ordering::Relaxed);
+		},
+		_ => discovery_ok.store(false, Ordering::Relaxed),
+	});
+	if !discovery_ok.load(Ordering::Relaxed) {
+		return;
+	}
+	let mut mask = [0u64; NUMA_MASK_WORDS];
+	for (word, found) in mask.iter_mut().zip(found.iter()) {
+		*word = found.load(Ordering::Relaxed);
+	}
+	let mut nodes_buf = [0u32; NUMA_MAX_NODES];
+	let n_nodes = numa_collect_nodes(&mask, &mut nodes_buf);
+	if n_nodes == 0 {
+		return;
+	}
+	let nodes = &nodes_buf[..n_nodes];
+	let max_node = nodes[n_nodes - 1] as usize;
+	let bytes = pages * NUMA_PAGE_BYTES;
+	let stripe_pages = NUMA_STRIPE_BYTES / NUMA_PAGE_BYTES;
+
+	let ptr = storage.ptr;
+	let ptr_addr = ptr as usize;
+	let fresh_start = storage.placed_bytes;
+	let placed_bytes = fresh_start.max(bytes);
+	let mask_changed = !storage.mask_valid || storage.mask != mask;
+	// First-touch pages that have never been placed by this allocation. One member of each node
+	// touches every page of the 2 MiB stripes assigned to that node, so transparent huge pages
+	// land on the stripe's node and smaller mappings are still deterministic.
+	if fresh_start < bytes {
+		let done: [AtomicU8; NUMA_MAX_NODES] = core::array::from_fn(|_| AtomicU8::new(0));
+		let touch_ok = AtomicBool::new(true);
+		let start_page = fresh_start / NUMA_PAGE_BYTES;
+		let end_page = bytes / NUMA_PAGE_BYTES;
+		fork.run(&|_j| {
+			let Some(node) = linux_numa_current_node() else {
+				touch_ok.store(false, Ordering::Relaxed);
+				return;
+			};
+			let Ok(idx) = nodes.binary_search(&node) else {
+				touch_ok.store(false, Ordering::Relaxed);
+				return;
+			};
+			if done[idx].swap(1, Ordering::AcqRel) != 0 {
+				return;
+			}
+			let mut page = start_page;
+			while page < end_page {
+				let stripe = page / stripe_pages;
+				let stripe_end = ((stripe + 1) * stripe_pages).min(end_page);
+				if numa_stripe_node(stripe, nodes) == node {
+					for p in page..stripe_end {
+						// SAFETY: `p * 4096 < bytes`, and the buffer is allocated for `pages` pages
+						// and not concurrently read or written during this fork run.
+						unsafe { (ptr_addr as *mut u8).add(p * NUMA_PAGE_BYTES).write_volatile(0) };
+					}
+				}
+				page = stripe_end;
+			}
+		});
+		// An unpinned or sequential fork can change nodes between the two runs: only record the
+		// placement when every selected node ran its touch.
+		if !touch_ok.load(Ordering::Relaxed) || done[..n_nodes].iter().any(|d| d.load(Ordering::Acquire) == 0) {
+			return;
+		}
+	}
+
+	// Migrate and bind the same tracked extent, including an unused tail on smaller products.
+	let moved_ok = !(mask_changed || fresh_start < bytes) || move_pages_by_stripe(ptr, placed_bytes, nodes);
+	// SAFETY: `ptr`/`placed_bytes` are a live page-aligned allocation range; `mask` has 1024 node bits
+	// and `mbind_maxnode(max_node)` accounts for the syscall's maxnode convention.
+	let bound_ok = unsafe {
+		libc::syscall(
+			libc::SYS_mbind,
+			ptr as *mut libc::c_void,
+			placed_bytes as libc::c_ulong,
+			libc::MPOL_BIND as libc::c_ulong,
+			mask.as_ptr(),
+			mbind_maxnode(max_node) as libc::c_ulong,
+			MPOL_MF_MOVE,
+		) == 0
+	};
+	// A failed bind may have partially changed policy. Keep the attempted extent for cleanup,
+	// but retry stripe migration if either syscall failed.
+	storage.placed_bytes = placed_bytes;
+	storage.mask = mask;
+	storage.mask_valid = moved_ok && bound_ok;
+}
+
+/// Move the pages of `[ptr, ptr + bytes)` to the node of their 2 MiB stripe in `nodes`. Returns
+/// `false` if the syscall did not move every page to its target.
+#[cfg(target_os = "linux")]
+fn move_pages_by_stripe(ptr: *mut u8, bytes: usize, nodes: &[u32]) -> bool {
+	const BATCH: usize = 256;
+	let pages = bytes / NUMA_PAGE_BYTES;
+	let stripe_pages = NUMA_STRIPE_BYTES / NUMA_PAGE_BYTES;
+	let mut addrs = [core::ptr::null_mut::<libc::c_void>(); BATCH];
+	let mut targets = [0i32; BATCH];
+	let mut status = [0i32; BATCH];
+	let mut base = 0usize;
+	let mut ok = true;
+	while base < pages {
+		let count = (pages - base).min(BATCH);
+		for i in 0..count {
+			let page = base + i;
+			let stripe = page / stripe_pages;
+			addrs[i] = unsafe { ptr.add(page * NUMA_PAGE_BYTES) }.cast();
+			targets[i] = numa_stripe_node(stripe, nodes) as i32;
+			status[i] = 0;
+		}
+		// SAFETY: `addrs[..count]`, `targets[..count]` and `status[..count]` are valid for the
+		// syscall's duration; pid 0 means the calling process.
+		let rc = unsafe {
+			libc::syscall(
+				libc::SYS_move_pages,
+				0 as libc::pid_t,
+				count as libc::c_ulong,
+				addrs.as_ptr(),
+				targets.as_ptr(),
+				status.as_mut_ptr(),
+				0 as libc::c_ulong,
+			)
+		};
+		if rc != 0 || status[..count].iter().zip(&targets[..count]).any(|(&s, &t)| s != t) {
+			ok = false;
+		}
+		base += count;
+	}
+	ok
 }
 
 const FLAGS_ACCUM: usize = 1 << 0;
@@ -2330,6 +2620,35 @@ pub unsafe fn gemm_with_scratch(
 /// Like [`gemm`], but the parallel stages run on `fork` (width `fork.width()`) instead of
 /// spindle's global pool, and spindle's lock is not taken. Width 1 runs inline without forking.
 ///
+/// # NUMA placement of the shared packing buffer
+///
+/// For width > 1 on Linux hosts with more than one NUMA node, the calling thread's shared packed
+/// LHS/RHS buffer (`MEM`) is homed deliberately instead of whichever node happens to claim the
+/// first jobs (#12, #13):
+///
+/// * The buffer is a 2 MiB-aligned allocation. Before the product runs, one extra [`Fork::run`]
+///   records the distinct NUMA node ids of the participants (through `getcpu`). They are sorted
+///   in ascending order; the order in which the [`Fork`] starts its members does not matter.
+/// * Fresh pages are first-touched in 2 MiB stripes by one participant of each node: stripe `s`
+///   (counted from the start of the buffer) belongs to `nodes[s % nodes.len()]`. The full list
+///   therefore determines every stripe deterministically.
+/// * The range is bound to the fork's nodes with `mbind(MPOL_BIND | MPOL_MF_MOVE)` on every
+///   product. This requests migration of pages outside the mask and prevents automatic NUMA
+///   balancing on the bound range; it does not prevent a later external `move_pages` from
+///   moving pages outside the mask (#13). On first use, growth, a node-set change, or retrying
+///   invalid placement, `move_pages` attempts to put each page on its stripe's node.
+/// * The kernel calls are best effort: if `getcpu` cannot report every participant's node, if a
+///   participant's node changes between the two `Fork::run` calls, or if `move_pages`/`mbind`
+///   fails, the placement may be partial or unchanged; later products retry it.
+/// * Off Linux, on a single-node host, and for width <= 1 no placement runs, and a fresh buffer
+///   keeps its page-sized allocation as before. A plain call using `MEM` discards any previous
+///   NUMA mapping rather than reusing a bound buffer. `PRIVATE_GEMM_X86_NUMA=0` at the first call
+///   disables placement for same-binary A/B measurements (see [`init`]).
+///
+/// At small depth (a depth block of at most 64) with at least two output column strips per
+/// member, each claim takes a whole column strip rather than one row-adjacent tile (#13);
+/// `PRIVATE_GEMM_X86_STRIP_CLAIM=0` disables that for measurements.
+///
 /// # Safety
 ///
 /// The same as [`gemm`]; additionally `fork` must honour the [`Fork`] contract.
@@ -3039,35 +3358,130 @@ unsafe fn gemm_impl(
 		return;
 	}
 
-	MEM.with(|mem| {
-		let mut storage;
-		let mut alloc;
-
-		let mem = match mem.try_borrow_mut() {
-			Ok(mem) => {
-				storage = mem;
-				&mut *storage
-			},
-			Err(_) => {
-				alloc = Vec::with_capacity(needed_pages);
-				&mut alloc
-			},
-		};
-		if mem.len() < needed_pages {
-			mem.reserve_exact(needed_pages - mem.len());
-			// SAFETY: `MaybeUninit<Page>` requires no initialisation, and `reserve_exact`
-			// guaranteed `mem.capacity() >= needed_pages`.
-			unsafe { mem.set_len(needed_pages) };
-		}
-		run(&mut mem[..needed_pages], None);
+	let mut use_mem = |storage: &mut AlignedMem| {
+		place_packing_for_fork(storage, needed_pages, fork, n_threads);
+		run(storage.as_pages_mut(needed_pages), None);
+	};
+	MEM.with(|mem| match mem.try_borrow_mut() {
+		Ok(mut storage) => use_mem(&mut storage),
+		Err(_) => {
+			let mut alloc = AlignedMem::new();
+			use_mem(&mut alloc);
+		},
 	});
 }
 
 #[repr(align(4096))]
 struct Page([u8; 4096]);
 
+/// The calling thread's packing buffer (`MEM`). It is grown by reallocating (the packing contents
+/// are rewritten by every product) and freed on thread exit. By default it has the historical
+/// page alignment and exact page size; when NUMA placement is active it is reallocated 2 MiB
+/// aligned so the 2 MiB stripes line up with transparent huge pages. Placement metadata lives
+/// here so it is reset with every allocation.
+struct AlignedMem {
+	ptr: *mut u8,
+	bytes: usize,
+	#[cfg(target_os = "linux")]
+	mapping: Option<(*mut libc::c_void, usize)>,
+	placed_bytes: usize,
+	mask: [u64; NUMA_MASK_WORDS],
+	mask_valid: bool,
+}
+
+impl AlignedMem {
+	const fn new() -> Self {
+		Self {
+			ptr: core::ptr::null_mut(),
+			bytes: 0,
+			#[cfg(target_os = "linux")]
+			mapping: None,
+			placed_bytes: 0,
+			mask: [0; NUMA_MASK_WORDS],
+			mask_valid: false,
+		}
+	}
+
+	fn ensure_pages(&mut self, pages: usize) {
+		#[cfg(target_os = "linux")]
+		if self.mapping.is_some() {
+			*self = Self::new();
+		}
+		let need = pages * core::mem::size_of::<Page>();
+		if need > self.bytes {
+			let layout = core::alloc::Layout::from_size_align(need, NUMA_PAGE_BYTES).expect("packing buffer layout");
+			let ptr = unsafe { std::alloc::alloc(layout) };
+			if ptr.is_null() {
+				std::alloc::handle_alloc_error(layout);
+			}
+			*self = Self { ptr, bytes: need, ..Self::new() };
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	fn ensure_numa_aligned(&mut self, pages: usize) {
+		let need = pages * core::mem::size_of::<Page>();
+		if self.mapping.is_some() && need <= self.bytes {
+			return;
+		}
+		let layout = core::alloc::Layout::from_size_align(need, NUMA_STRIPE_BYTES).expect("NUMA packing buffer layout");
+		let bytes = layout.pad_to_align().size();
+		let len = bytes.checked_add(NUMA_STRIPE_BYTES - NUMA_PAGE_BYTES).expect("NUMA packing mapping size");
+		// Use a dedicated mapping so a failed reset cannot leak policy to the allocator.
+		let base = unsafe {
+			libc::mmap(
+				core::ptr::null_mut(),
+				len,
+				libc::PROT_READ | libc::PROT_WRITE,
+				libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+				-1,
+				0,
+			)
+		};
+		if base == libc::MAP_FAILED {
+			std::alloc::handle_alloc_error(layout);
+		}
+		let offset = (base as usize).wrapping_neg() & (NUMA_STRIPE_BYTES - 1);
+		// SAFETY: the Linux x86 mapping is page-aligned; offset fits the reserved padding.
+		let ptr = unsafe { base.cast::<u8>().add(offset) };
+		*self = Self { ptr, bytes, mapping: Some((base, len)), ..Self::new() };
+	}
+
+	fn as_pages_mut(&mut self, pages: usize) -> &mut [core::mem::MaybeUninit<Page>] {
+		if pages == 0 {
+			return &mut [];
+		}
+		// SAFETY: `ensure_pages`/`ensure_numa_aligned` allocated at least `pages` pages aligned to
+		// `Page`, and uninitialised bytes are valid `MaybeUninit<Page>`.
+		unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<core::mem::MaybeUninit<Page>>(), pages) }
+	}
+
+	fn capacity(&self) -> usize {
+		self.bytes / core::mem::size_of::<Page>()
+	}
+}
+
+impl Drop for AlignedMem {
+	fn drop(&mut self) {
+		#[cfg(target_os = "linux")]
+		if let Some((base, len)) = self.mapping {
+			if self.placed_bytes != 0 {
+				reset_numa_policy(self.ptr, self.placed_bytes);
+			}
+			// SAFETY: this is the original live mapping returned by mmap.
+			unsafe { libc::munmap(base, len) };
+			return;
+		}
+		if !self.ptr.is_null() {
+			let old = core::alloc::Layout::from_size_align(self.bytes, NUMA_PAGE_BYTES).expect("old packing buffer layout");
+			// SAFETY: `self.ptr` was allocated with `old` in `ensure_pages`.
+			unsafe { std::alloc::dealloc(self.ptr, old) };
+		}
+	}
+}
+
 thread_local! {
-	static MEM: RefCell<Vec<core::mem::MaybeUninit<Page>>> = const { RefCell::new(Vec::new()) };
+	static MEM: RefCell<AlignedMem> = const { RefCell::new(AlignedMem::new()) };
 }
 
 #[inline]
@@ -5845,6 +6259,92 @@ mod tests_c32_gather_scatter {
 }
 
 #[cfg(test)]
+mod tests_numa_placement {
+	use super::*;
+
+	/// Stripe assignment is the sorted node list indexed round-robin from stripe 0, so it does
+	/// not depend on the order in which the fork's members arrived or started.
+	#[test]
+	fn striped_home_choice_is_deterministic() {
+		let nodes = [0u32, 1, 2, 3];
+		assert_eq!(numa_stripe_node(0, &nodes), 0);
+		assert_eq!(numa_stripe_node(1, &nodes), 1);
+		assert_eq!(numa_stripe_node(3, &nodes), 3);
+		assert_eq!(numa_stripe_node(4, &nodes), 0);
+		assert_eq!(numa_stripe_node(5, &nodes), 1);
+		// Two nodes: alternating 2 MiB stripes, and a one-node fork homes every stripe there.
+		assert_eq!(numa_stripe_node(0, &[0, 1]), 0);
+		assert_eq!(numa_stripe_node(1, &[0, 1]), 1);
+		assert_eq!(numa_stripe_node(2, &[0, 1]), 0);
+		for stripe in 0..8 {
+			assert_eq!(numa_stripe_node(stripe, &[3]), 3);
+		}
+	}
+
+	#[test]
+	fn striped_home_choice_uses_sparse_node_ids() {
+		let nodes = [2, 7, 64];
+		assert_eq!(core::array::from_fn(|s| numa_stripe_node(s, &nodes)), [2, 7, 64, 2, 7, 64, 2]);
+	}
+
+	/// Node bits are collected in ascending id order regardless of the order members report them.
+	#[test]
+	fn collected_nodes_are_sorted_and_distinct() {
+		let mut mask = [0u64; NUMA_MASK_WORDS];
+		for node in [5u32, 0, 63, 64, 70, 5] {
+			mask[node as usize / 64] |= 1u64 << (node as usize % 64);
+		}
+		let mut out = [0u32; 8];
+		let n = numa_collect_nodes(&mask, &mut out);
+		assert_eq!(&out[..n], &[0, 5, 63, 64, 70]);
+	}
+
+	#[test]
+	fn empty_mask_has_no_nodes() {
+		let mask = [0u64; NUMA_MASK_WORDS];
+		let mut out = [0u32; 4];
+		assert_eq!(numa_collect_nodes(&mask, &mut out), 0);
+	}
+
+	/// Linux `mbind` needs `maxnode >= highest_node + 2`; empirically `maxnode = 1` for node 0
+	/// returned EINVAL and `maxnode = 2` succeeded.
+	#[test]
+	fn mbind_maxnode_accounts_for_kernel_off_by_one() {
+		assert_eq!(mbind_maxnode(0), 2);
+		assert_eq!(mbind_maxnode(1), 3);
+		assert_eq!(mbind_maxnode(3), 5);
+	}
+
+	#[test]
+	fn plain_packing_buffer_is_page_sized_and_aligned() {
+		let mut mem = AlignedMem::new();
+		mem.ensure_pages(1);
+		assert_eq!(mem.capacity(), 1);
+		assert_eq!(mem.ptr as usize % NUMA_PAGE_BYTES, 0);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn numa_packing_mapping_is_aligned_and_discarded_for_plain_calls() {
+		let mut mem = AlignedMem::new();
+		mem.ensure_pages(1);
+		mem.ensure_numa_aligned(3);
+		assert_eq!(mem.ptr as usize % NUMA_STRIPE_BYTES, 0);
+		assert_eq!(mem.bytes % NUMA_STRIPE_BYTES, 0);
+		assert!(mem.capacity() >= 3);
+		assert_eq!(mem.placed_bytes, 0);
+		assert!(!mem.mask_valid);
+		let ptr = mem.ptr;
+		mem.ensure_numa_aligned(1);
+		assert_eq!(mem.ptr, ptr);
+		place_packing_for_fork(&mut mem, 1, None, 1);
+		assert!(mem.mapping.is_none());
+		assert_eq!(mem.capacity(), 1);
+		mem.ensure_numa_aligned(1); // Exercise mapping cleanup through Drop as well.
+	}
+}
+
+#[cfg(test)]
 mod tests_claim_pack {
 	use super::*;
 	use std::sync::atomic::AtomicUsize;
@@ -6399,6 +6899,22 @@ mod tests_milli_par_tiling {
 		assert!(!claims_strips(16, 11, 5, 39, 3));
 		// an empty range never claims strips
 		assert!(!claims_strips(16, 11, 7, 7, 1));
+	}
+
+	/// The small-depth dispatch crossover across the widths at issue in #13: depth <= 64 claims
+	/// whole column strips while there are at least two strips per member; depth 65 and above, or
+	/// one strip short of two per member, keeps the per-job queue.
+	#[test]
+	fn strip_claim_crossover_across_widths() {
+		let rows = 4usize;
+		for width in [2usize, 3, 4, 8, 16, 32, 48, 64, 96] {
+			let enough = rows * (2 * width);
+			let short = enough - rows;
+			assert!(claims_strips(16, rows, 0, enough, width), "width {width}: depth 16 with 2 strips/member");
+			assert!(claims_strips(64, rows, 0, enough, width), "width {width}: depth 64 with 2 strips/member");
+			assert!(!claims_strips(16, rows, 0, short, width), "width {width}: one strip short of 2/member");
+			assert!(!claims_strips(65, rows, 0, enough, width), "width {width}: depth 65 stays per-job");
+		}
 	}
 
 	struct ScopeFork(usize);
