@@ -1639,7 +1639,11 @@ pub enum DType {
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Accum {
+	/// Overwrite the destination: `dst = alpha * lhs * rhs`. With `depth == 0` the contraction is
+	/// empty, so the stored entries become the zeros of `dst`.
 	Replace,
+	/// Add into an initialized destination: `dst += alpha * lhs * rhs`. With `depth == 0` this
+	/// leaves `dst` unchanged.
 	Add,
 }
 
@@ -2416,6 +2420,55 @@ pub unsafe fn gemm(
 	}
 }
 
+/// Store the value a zero-length contraction leaves in `dst` for `Accum::Replace`: the zeros of
+/// the `nrows x ncols` element block, over the same entries the store epilogue writes for
+/// `depth > 0`. The strides are in bytes, as `gemm_impl` normalizes them, and the orientation is
+/// already normalized (the row stride is no larger in magnitude than the column stride, and the
+/// index arrays match).
+#[allow(clippy::too_many_arguments)]
+unsafe fn zero_dst(
+	dst: *mut (),
+	dst_rs: isize,
+	dst_cs: isize,
+	dst_row_idx: *const (),
+	dst_col_idx: *const (),
+	dst_kind: DstKind,
+	itype: IType,
+	nrows: usize,
+	ncols: usize,
+	sizeof: usize,
+) {
+	// SAFETY: The caller upholds the `gemm` contract for `dst` and the index arrays; `itype`
+	// selects the index width the epilogue reads the same arrays with.
+	let index = |idx: *const (), i: usize| unsafe {
+		match itype {
+			IType::U32 => *(idx as *const u32).add(i) as isize,
+			IType::U64 => *(idx as *const u64).add(i) as isize,
+		}
+	};
+
+	let base = dst as *mut u8;
+	for j in 0..ncols {
+		// The triangle is selected by the unmapped row/column position, as in the epilogue.
+		let (row_min, row_max) = match dst_kind {
+			DstKind::Full => (0, nrows),
+			DstKind::Lower => (j, nrows),
+			DstKind::Upper => (0, (j + 1).min(nrows)),
+		};
+
+		let col = if dst_col_idx.is_null() { j as isize } else { index(dst_col_idx, j) };
+		let col_offset = col * dst_cs;
+
+		for i in row_min..row_max {
+			let row = if dst_row_idx.is_null() { i as isize } else { index(dst_row_idx, i) };
+			// SAFETY: In bounds by the contract, over the strides above.
+			unsafe {
+				core::ptr::write_bytes(base.offset(col_offset + row * dst_rs), 0, sizeof);
+			}
+		}
+	}
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn gemm_impl(
 	dtype: DType,
@@ -2506,6 +2559,21 @@ unsafe fn gemm_impl(
 		lhs = lhs.wrapping_byte_offset((nrows - 1) as isize * lhs_rs);
 		dst_rs = -dst_rs;
 		lhs_rs = -lhs_rs;
+	}
+
+	// A zero-length contraction contributes `alpha * 0`, so the result is the zero matrix in
+	// the `Accum::Replace` case (`beta` is zero; `Accum::Add` returned above). Store it over the
+	// same entries the epilogue stores for `depth > 0`, in the normalized orientation, so the
+	// driver's depth loop running zero times is not visible in `dst`.
+	if depth == 0 {
+		// SAFETY: The caller upholds the `gemm` contract: `dst` is valid for writes of
+		// `nrows x ncols` elements over the strides below, and the index arrays are valid for
+		// the same extents. The swaps and the negative-stride rebase above only re-expressed
+		// the same element set.
+		unsafe {
+			zero_dst(dst, dst_rs, dst_cs, dst_row_idx, dst_col_idx, dst_kind, itype, nrows, ncols, sizeof);
+		}
+		return;
 	}
 
 	if lhs_cs < 0 && depth > 0 {
