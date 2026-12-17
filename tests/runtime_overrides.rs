@@ -281,6 +281,13 @@ fn default_is_unchanged_and_overrides_are_observable_and_accurate() {
 	let used = last_used();
 	assert!(used.pack_a, "non-unit stride A must fall back to packing");
 	assert!(used.pack_a_fallback, "the fallback must be observable");
+	let a: &[f64] = bytemuck::cast_slice(&lhs_rm);
+	let b: &[f64] = bytemuck::cast_slice(&rhs);
+	let scale = bytemuck::cast_slice::<_, f64>(&alpha)[0];
+	let want: Vec<_> = (0..128)
+		.map(|i| scale * (0..8).map(|p| a[(i % 16) * 8 + p] * b[(i / 16) * 8 + p]).sum::<f64>())
+		.collect();
+	check_close(&dst_rm, &want, 8, "non-unit-stride fallback");
 
 	// 3b. Forced packing on the parallel path (MilliPar) also agrees with the reference.
 	set(GemmOverrides {
@@ -331,9 +338,8 @@ fn default_is_unchanged_and_overrides_are_observable_and_accurate() {
 	let tall_m = 1_000_000usize;
 	let tall_n = 8usize;
 	let tall_k = 8usize;
-	let auto_tall = run_f64(InstrSet::Avx256, tall_m, tall_n, tall_k, 1);
 	set(GemmOverrides::default());
-	let _ = run_f64(InstrSet::Avx256, tall_m, tall_n, tall_k, 1);
+	let auto_tall = run_f64(InstrSet::Avx256, tall_m, tall_n, tall_k, 1);
 	let used_tall = last_used();
 	if used_tall.pack_b {
 		let auto_bits: Vec<u64> = auto_tall.iter().map(|v| v.to_bits()).collect();
