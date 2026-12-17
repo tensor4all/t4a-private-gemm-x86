@@ -469,6 +469,66 @@ fn default_is_unchanged_and_overrides_are_observable_and_accurate() {
 	let used = last_used();
 	assert_eq!((used.mf, used.nf), (2, 3));
 
+	// 5b. Parallel calls reject mc and nc overrides explicitly.
+	for (label, ov) in [
+		(
+			"mc",
+			GemmOverrides {
+				mc: Some(48),
+				..GemmOverrides::default()
+			},
+		),
+		(
+			"nc",
+			GemmOverrides {
+				nc: Some(48),
+				..GemmOverrides::default()
+			},
+		),
+	] {
+		set(ov);
+		let mut dst = vec![0.0f64; 64 * 64];
+		let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+			gemm_with(
+				DType::F64,
+				IType::U64,
+				InstrSet::Avx256,
+				64,
+				64,
+				128,
+				dst.as_mut_ptr().cast(),
+				1,
+				64,
+				core::ptr::null(),
+				core::ptr::null(),
+				DstKind::Full,
+				Accum::Replace,
+				lhs.as_ptr().cast(),
+				1,
+				64,
+				false,
+				core::ptr::null(),
+				0,
+				rhs.as_ptr().cast(),
+				1,
+				128,
+				false,
+				alpha.as_ptr().cast(),
+				&ScopeFork(2),
+			);
+		}))
+		.expect_err(&format!("parallel call with {label} override must panic"));
+		let msg = err
+			.downcast_ref::<&str>()
+			.copied()
+			.or_else(|| err.downcast_ref::<String>().map(String::as_str))
+			.unwrap_or("");
+		assert!(
+			msg.contains("mc/nc overrides require serial execution"),
+			"unexpected panic message for {label}: {msg:?}"
+		);
+	}
+
 	// 6. Forced packing B still fits the stack-size query.
 	set(GemmOverrides {
 		pack_b: PackPolicy::Always,
@@ -511,6 +571,54 @@ fn default_is_unchanged_and_overrides_are_observable_and_accurate() {
 	}
 	let (want, _) = reference_f64(64, 64, 64);
 	check_close(&dst, &want, 64, "pack_b Always with gemm_with_stack");
+
+	// 6b. kc < DEPTH_BLOCK above the packed-driver floor fits gemm_stack_bytes.
+	set(GemmOverrides {
+		kc: Some(64),
+		..GemmOverrides::default()
+	});
+	let (m, n, k) = (512usize, 512usize, 512usize);
+	let len = gemm_stack_bytes(DType::F64, InstrSet::Avx256, m, n, k);
+	let mut stack: Vec<std::mem::MaybeUninit<u8>> = (0..len).map(|_| std::mem::MaybeUninit::uninit()).collect();
+	let lhs = values(DType::F64, m * k, 11);
+	let rhs = values(DType::F64, k * n, 23);
+	let alpha = values(DType::F64, 1, 37);
+	let mut dst = vec![0.0f64; m * n];
+	unsafe {
+		gemm_with_stack(
+			DType::F64,
+			IType::U64,
+			InstrSet::Avx256,
+			m,
+			n,
+			k,
+			dst.as_mut_ptr().cast(),
+			1,
+			m as isize,
+			core::ptr::null(),
+			core::ptr::null(),
+			DstKind::Full,
+			Accum::Replace,
+			lhs.as_ptr().cast(),
+			1,
+			m as isize,
+			false,
+			core::ptr::null(),
+			0,
+			rhs.as_ptr().cast(),
+			1,
+			k as isize,
+			false,
+			alpha.as_ptr().cast(),
+			&mut stack,
+		);
+	}
+	assert_eq!(last_used().kc, 64);
+	let want = run_f64(InstrSet::Avx256, m, n, k, 1);
+	assert!(
+		dst.iter().zip(&want).all(|(g, w)| g.to_bits() == w.to_bits()),
+		"kc=64 512x512x512 gemm_with_stack differs from gemm"
+	);
 
 	// Leave the process-wide default restored for any test harness reusing this binary.
 	set_overrides(GemmOverrides::default());
