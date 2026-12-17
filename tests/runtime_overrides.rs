@@ -279,6 +279,50 @@ fn default_is_unchanged_and_overrides_are_observable_and_accurate() {
 	assert!(used.pack_a, "non-unit stride A must fall back to packing");
 	assert!(used.pack_a_fallback, "the fallback must be observable");
 
+	// 3b. Forced packing on the parallel path (MilliPar) also agrees with the reference.
+	set(GemmOverrides {
+		pack_a: PackPolicy::Always,
+		pack_b: PackPolicy::Always,
+		..GemmOverrides::default()
+	});
+	let lhs = values(DType::F64, 64 * 64, 11);
+	let rhs = values(DType::F64, 64 * 64, 23);
+	let alpha = values(DType::F64, 1, 37);
+	let mut dst = vec![0.0f64; 64 * 64];
+	unsafe {
+		gemm_with(
+			DType::F64,
+			IType::U64,
+			InstrSet::Avx256,
+			64,
+			64,
+			64,
+			dst.as_mut_ptr().cast(),
+			1,
+			64,
+			core::ptr::null(),
+			core::ptr::null(),
+			DstKind::Full,
+			Accum::Replace,
+			lhs.as_ptr().cast(),
+			1,
+			64,
+			false,
+			core::ptr::null(),
+			0,
+			rhs.as_ptr().cast(),
+			1,
+			64,
+			false,
+			alpha.as_ptr().cast(),
+			&ScopeFork(2),
+		);
+	}
+	let (want_par, _) = reference_f64(64, 64, 64);
+	check_close(&dst, &want_par, 64, "parallel pack always");
+	let used = last_used();
+	assert!(used.pack_a && used.pack_b);
+
 	// 4. Numeric blocking overrides reach the kernel and the accessor.
 	set(GemmOverrides {
 		kc: Some(128),
@@ -294,6 +338,45 @@ fn default_is_unchanged_and_overrides_are_observable_and_accurate() {
 	assert_eq!(used.mc, 48);
 	assert_eq!(used.nc, 48);
 	assert_eq!((used.mf, used.nf), (1, 1));
+
+	// 4b. The stack-size query covers the overridden blocking (kc/mc/nc) as well as pack_b.
+	let len = gemm_stack_bytes(DType::F64, InstrSet::Avx256, 64, 64, 300);
+	let mut stack: Vec<std::mem::MaybeUninit<u8>> = (0..len).map(|_| std::mem::MaybeUninit::uninit()).collect();
+	let lhs = values(DType::F64, 64 * 300, 11);
+	let rhs = values(DType::F64, 300 * 64, 23);
+	let alpha = values(DType::F64, 1, 37);
+	let mut dst = vec![0.0f64; 64 * 64];
+	unsafe {
+		gemm_with_stack(
+			DType::F64,
+			IType::U64,
+			InstrSet::Avx256,
+			64,
+			64,
+			300,
+			dst.as_mut_ptr().cast(),
+			1,
+			64,
+			core::ptr::null(),
+			core::ptr::null(),
+			DstKind::Full,
+			Accum::Replace,
+			lhs.as_ptr().cast(),
+			1,
+			64,
+			false,
+			core::ptr::null(),
+			0,
+			rhs.as_ptr().cast(),
+			1,
+			300,
+			false,
+			alpha.as_ptr().cast(),
+			&mut stack,
+		);
+	}
+	let (want_stack, _) = reference_f64(64, 64, 300);
+	check_close(&dst, &want_stack, 300, "blocking overrides with gemm_with_stack");
 
 	// 5. mf/nf overrides on the parallel path.
 	set(GemmOverrides {

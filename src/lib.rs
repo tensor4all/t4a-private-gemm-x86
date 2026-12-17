@@ -4132,8 +4132,6 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 			};
 			let rows = if ov.mc.is_some() {
 				a.next_multiple_of(row_chunk[3]).next_multiple_of(mr)
-			} else if row_chunk[1] <= l3_r / 2 {
-				a.next_multiple_of(row_chunk[1]).next_multiple_of(mr)
 			} else {
 				a.min(cap(&row_chunk).max(l2_r)).next_multiple_of(mr)
 			};
@@ -4144,8 +4142,6 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 				let limit = if pack_b_always { b } else { tall_cols };
 				let cols = if ov.nc.is_some() {
 					limit.next_multiple_of(col_chunk[3]).next_multiple_of(nr)
-				} else if col_chunk[1] <= l3_r / 2 {
-					limit.next_multiple_of(col_chunk[1]).next_multiple_of(nr)
 				} else {
 					limit.min(cap(&col_chunk)).next_multiple_of(nr)
 				};
