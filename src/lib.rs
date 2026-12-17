@@ -185,23 +185,6 @@ pub fn last_used() -> UsedSettings {
 	LAST_USED.with(|c| c.get())
 }
 
-fn record_first_block(pack_a: bool, pack_b: bool, pack_a_fallback: bool, kc: usize, mc: usize, nc: usize) {
-	LAST_USED.with(|c| {
-		c.set(UsedSettings {
-			pack_a,
-			pack_b,
-			pack_a_fallback,
-			pack_a_mixed: false,
-			pack_b_mixed: false,
-			kc,
-			mc,
-			nc,
-			mf: 1,
-			nf: 1,
-		})
-	});
-}
-
 fn record_packed_driver(depth: usize, kc_block: usize) {
 	LAST_USED.with(|c| {
 		c.set(UsedSettings {
@@ -3335,9 +3318,37 @@ unsafe fn gemm_impl(
 		} else {
 			packing(depth % kc_block)
 		};
-		let pack_a_fallback = ov.pack_a == PackPolicy::Never && first_packing.0;
-		let mut first_block = true;
+		let pack_a_flags = if ov.pack_a == PackPolicy::Always { FLAGS_PACK_A_FORCE } else { 0 };
+		let panel_plan = |kc: usize| {
+			let f = kc.div_ceil(64);
+			let l2 = l2 / 64 / f;
+			let l3 = l3 / 64 / f;
+			let rowmajor = n_threads <= 1 && m >= 3 * n / 2 && m >= l3;
+			let small_colmajor = n_threads <= 1 && !rowmajor && m < l2 && n < l2 && ov.mc.is_none() && ov.nc.is_none();
+			let plan = if small_colmajor {
+				None
+			} else {
+				Some(plan_chunks(m, n, kc, sizeof, mr, nr, l2, l3, n_threads > 1, &ov))
+			};
+			(rowmajor, plan)
+		};
 		let mut f = || {
+			let first_plan = panel_plan(first_kc);
+			let (mc, nc) = first_plan.1.as_ref().map(|(rc, cc, _, _)| (rc[3], cc[3])).unwrap_or((m, n));
+			LAST_USED.with(|c| {
+				c.set(UsedSettings {
+					pack_a: first_packing.0,
+					pack_b: first_packing.1,
+					pack_a_fallback: ov.pack_a == PackPolicy::Never && first_packing.0,
+					pack_a_mixed: first_packing.0 != tail_packing.0,
+					pack_b_mixed: first_packing.1 != tail_packing.1,
+					kc: first_kc,
+					mc,
+					nc,
+					mf: 1,
+					nf: 1,
+				})
+			});
 			let fork = { fork }.0;
 			let mut k = 0;
 			let mut beta = beta;
@@ -3348,20 +3359,11 @@ unsafe fn gemm_impl(
 			while k < depth {
 				let kc = Ord::min(depth - k, kc_block);
 
-				let f = kc.div_ceil(64);
-				let l1 = l1 / 64 / f;
-				let l2 = l2 / 64 / f;
-				let l3 = l3 / 64 / f;
-
-				let tall = m >= 3 * n / 2 && m >= l3;
-				let (pack_lhs, pack_rhs) = if kc == first_kc { first_packing } else { tail_packing };
-
-				let rowmajor = if n_threads > 1 {
-					false
-				} else if tall {
-					true
+				// A short tail can change the cache-scaled layout and the packed strides.
+				let ((pack_lhs, pack_rhs), (rowmajor, plan)) = if kc == first_kc {
+					(first_packing, first_plan)
 				} else {
-					false
+					(tail_packing, panel_plan(kc))
 				};
 
 				let info = MicrokernelInfo {
@@ -3379,7 +3381,7 @@ unsafe fn gemm_impl(
 							DstKind::Upper => FLAGS_UPPER,
 							DstKind::Full => 0,
 						} | if rowmajor { FLAGS_ROWMAJOR } else { 0 }
-						| if ov.pack_a == PackPolicy::Always { FLAGS_PACK_A_FORCE } else { 0 },
+						| pack_a_flags,
 					depth: kc,
 					lhs_rs,
 					lhs_cs,
@@ -3395,24 +3397,7 @@ unsafe fn gemm_impl(
 					diag_stride: real_diag_stride,
 				};
 
-				let small_colmajor = n_threads <= 1 && !rowmajor && m < l2 && n < l2 && ov.mc.is_none() && ov.nc.is_none();
-				let plan = if small_colmajor {
-					None
-				} else {
-					Some(plan_chunks(m, n, kc, sizeof, mr, nr, l2, l3, n_threads > 1, &ov))
-				};
-				if first_block {
-					let (mc, nc) = plan.as_ref().map(|(rc, cc, _, _)| (rc[3], cc[3])).unwrap_or((m, n));
-					record_first_block(pack_lhs, pack_rhs, pack_a_fallback, kc, mc, nc);
-					LAST_USED.with(|c| {
-						let mut used = c.get();
-						used.pack_a_mixed = first_packing.0 != tail_packing.0;
-						used.pack_b_mixed = first_packing.1 != tail_packing.1;
-						c.set(used);
-					});
-					first_block = false;
-				}
-				if small_colmajor {
+				if plan.is_none() {
 					let microkernel = microkernel[nr - 1];
 					let pack = pack[0];
 					millikernel_colmajor(

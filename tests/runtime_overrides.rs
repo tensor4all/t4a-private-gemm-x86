@@ -382,6 +382,8 @@ fn default_is_unchanged_and_overrides_are_observable_and_accurate() {
 	assert_eq!(used.kc, 128);
 	assert_eq!(used.mc, 48);
 	assert_eq!(used.nc, 48);
+	assert!(!used.pack_a_mixed);
+	assert!(!used.pack_b_mixed);
 	assert_eq!((used.mf, used.nf), (1, 1));
 
 	// 4b. The stack-size query covers the overridden blocking (kc/mc/nc) as well as pack_b.
