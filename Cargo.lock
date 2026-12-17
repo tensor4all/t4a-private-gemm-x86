@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "t4a-private-gemm-x86"
-version = "0.1.33"
+version = "0.1.34"
 dependencies = [
  "aligned-vec",
  "bytemuck",

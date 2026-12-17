@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.34 (2026-12-17)
+
+- #53 stack/packing size queries are monotone in the shape; slab reuse test added
+- #54 gemm_with on a Fork: NUMA homing / mbind
+- #55 NUMA packing gated behind the rayon feature
+
 ## [Unreleased]
 
 - #37: Added `gemm_team` / `gemm_team_scratch` with `DomainSlot` and `TeamScratch` (the same shape as `t4a-gemm`'s team entry). Domains arrive as a per-participant map, so members of one domain need not have adjacent indices. Each domain's job counter and pack flags now live in that domain's own storage next to its packed slabs. The entry makes no allocation for up to 64 domains, and `per_member` is always 0.
