@@ -37,7 +37,7 @@ pub enum PackPolicy {
 /// values (`kc`, `mc`, `nc`, `mf`, `nf`) are positive element counts; `None` keeps the automatic
 /// value. `kc` is the contraction depth block (default 512), `mc`/`nc` replace the innermost
 /// macro row/column block of the serial [`plan_chunks`] hierarchy (rounded to a multiple of
-/// `mr`/`nr`; the parallel plan keeps its domain-safe L3 tiling), and `mf`/`nf` replace the
+/// `mr`/`nr`; parallel execution rejects these overrides), and `mf`/`nf` replace the
 /// parallel job-grid factors of the rayon path. `Some(0)` is rejected by [`set_overrides`].
 ///
 /// Set them programmatically with [`set_overrides`], or through the environment variables
@@ -64,11 +64,17 @@ pub struct GemmOverrides {
 /// read unpacked (non-unit stride or a diagonal vector), so it was packed anyway. `kc`, `mc`,
 /// `nc`, `mf` and `nf` are the effective values; `mc`/`nc` are `0` only on the specialized
 /// single-thread AVX2 packed f64/f32 driver, which owns its own blocking.
+/// The packing booleans describe the first depth block; the mixed flags indicate a different
+/// decision in a later block.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct UsedSettings {
 	pub pack_a: bool,
 	pub pack_b: bool,
 	pub pack_a_fallback: bool,
+	/// Whether depth blocks made different packing decisions for A.
+	pub pack_a_mixed: bool,
+	/// Whether depth blocks made different packing decisions for B.
+	pub pack_b_mixed: bool,
 	pub kc: usize,
 	pub mc: usize,
 	pub nc: usize,
@@ -76,15 +82,7 @@ pub struct UsedSettings {
 	pub nf: usize,
 }
 
-static OV_PACK_A: AtomicU8 = AtomicU8::new(0);
-static OV_PACK_B: AtomicU8 = AtomicU8::new(0);
-static OV_KC: AtomicUsize = AtomicUsize::new(0);
-static OV_MC: AtomicUsize = AtomicUsize::new(0);
-static OV_NC: AtomicUsize = AtomicUsize::new(0);
-static OV_MF: AtomicUsize = AtomicUsize::new(0);
-static OV_NF: AtomicUsize = AtomicUsize::new(0);
-static OV_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-static OV_ENV: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+static OV_SETTINGS: std::sync::OnceLock<std::sync::Mutex<GemmOverrides>> = std::sync::OnceLock::new();
 
 thread_local! {
 	static LAST_USED: core::cell::Cell<UsedSettings> = const {
@@ -92,6 +90,8 @@ thread_local! {
 			pack_a: false,
 			pack_b: false,
 			pack_a_fallback: false,
+			pack_a_mixed: false,
+			pack_b_mixed: false,
 			kc: 0,
 			mc: 0,
 			nc: 0,
@@ -121,30 +121,6 @@ fn kc_block_for(o: &GemmOverrides, l2_elems: usize) -> usize {
 	o.kc.unwrap_or(DEPTH_BLOCK).min(max_kc.max(64))
 }
 
-fn current_overrides() -> GemmOverrides {
-	ensure_override_env();
-	if !OV_ACTIVE.load(Ordering::Relaxed) {
-		return GemmOverrides::default();
-	}
-	overrides()
-}
-
-fn pack_policy_from_u8(v: u8) -> PackPolicy {
-	match v {
-		1 => PackPolicy::Always,
-		2 => PackPolicy::Never,
-		_ => PackPolicy::Auto,
-	}
-}
-
-fn pack_policy_to_u8(p: PackPolicy) -> u8 {
-	match p {
-		PackPolicy::Auto => 0,
-		PackPolicy::Always => 1,
-		PackPolicy::Never => 2,
-	}
-}
-
 fn parse_pack_policy(s: &str) -> Option<PackPolicy> {
 	match s.to_ascii_lowercase().as_str() {
 		"auto" => Some(PackPolicy::Auto),
@@ -166,52 +142,26 @@ fn read_override_env<T>(name: &str, parse: fn(&str) -> Option<T>) -> Option<T> {
 	}
 }
 
-fn ensure_override_env() {
-	OV_ENV.get_or_init(|| {
-		let pack = |name| read_override_env(name, parse_pack_policy);
+fn ensure_override_env() -> &'static std::sync::Mutex<GemmOverrides> {
+	OV_SETTINGS.get_or_init(|| {
+		let pack = |name| read_override_env(name, parse_pack_policy).unwrap_or_default();
 		let num = |name| read_override_env(name, parse_positive_usize);
-		if let Some(v) = pack("PRIVATE_GEMM_X86_PACK_A") {
-			OV_PACK_A.store(pack_policy_to_u8(v), Ordering::Relaxed);
-		}
-		if let Some(v) = pack("PRIVATE_GEMM_X86_PACK_B") {
-			OV_PACK_B.store(pack_policy_to_u8(v), Ordering::Relaxed);
-		}
-		if let Some(v) = num("PRIVATE_GEMM_X86_KC") {
-			OV_KC.store(v, Ordering::Relaxed);
-		}
-		if let Some(v) = num("PRIVATE_GEMM_X86_MC") {
-			OV_MC.store(v, Ordering::Relaxed);
-		}
-		if let Some(v) = num("PRIVATE_GEMM_X86_NC") {
-			OV_NC.store(v, Ordering::Relaxed);
-		}
-		if let Some(v) = num("PRIVATE_GEMM_X86_MF") {
-			OV_MF.store(v, Ordering::Relaxed);
-		}
-		if let Some(v) = num("PRIVATE_GEMM_X86_NF") {
-			OV_NF.store(v, Ordering::Relaxed);
-		}
-		OV_ACTIVE.store(
-			OV_PACK_A.load(Ordering::Relaxed) != 0
-				|| OV_PACK_B.load(Ordering::Relaxed) != 0
-				|| OV_KC.load(Ordering::Relaxed) != 0
-				|| OV_MC.load(Ordering::Relaxed) != 0
-				|| OV_NC.load(Ordering::Relaxed) != 0
-				|| OV_MF.load(Ordering::Relaxed) != 0
-				|| OV_NF.load(Ordering::Relaxed) != 0,
-			Ordering::Relaxed,
-		);
-	});
-}
-
-fn load_pos(atomic: &AtomicUsize) -> Option<usize> {
-	match atomic.load(Ordering::Relaxed) {
-		0 => None,
-		v => Some(v),
-	}
+		std::sync::Mutex::new(GemmOverrides {
+			pack_a: pack("PRIVATE_GEMM_X86_PACK_A"),
+			pack_b: pack("PRIVATE_GEMM_X86_PACK_B"),
+			kc: num("PRIVATE_GEMM_X86_KC"),
+			mc: num("PRIVATE_GEMM_X86_MC"),
+			nc: num("PRIVATE_GEMM_X86_NC"),
+			mf: num("PRIVATE_GEMM_X86_MF"),
+			nf: num("PRIVATE_GEMM_X86_NF"),
+		})
+	})
 }
 
 /// Set the process-wide packing and blocking overrides (#41).
+///
+/// Caller-owned scratch and packing size queries must use the same settings as the product
+/// call. Coordinate any concurrent changes with the query and the call.
 ///
 /// # Panics
 ///
@@ -222,29 +172,12 @@ pub fn set_overrides(overrides: GemmOverrides) {
 	assert!(overrides.nc != Some(0), "nc override must be positive or None");
 	assert!(overrides.mf != Some(0), "mf override must be positive or None");
 	assert!(overrides.nf != Some(0), "nf override must be positive or None");
-	ensure_override_env();
-	OV_PACK_A.store(pack_policy_to_u8(overrides.pack_a), Ordering::Relaxed);
-	OV_PACK_B.store(pack_policy_to_u8(overrides.pack_b), Ordering::Relaxed);
-	OV_KC.store(overrides.kc.unwrap_or(0), Ordering::Relaxed);
-	OV_MC.store(overrides.mc.unwrap_or(0), Ordering::Relaxed);
-	OV_NC.store(overrides.nc.unwrap_or(0), Ordering::Relaxed);
-	OV_MF.store(overrides.mf.unwrap_or(0), Ordering::Relaxed);
-	OV_NF.store(overrides.nf.unwrap_or(0), Ordering::Relaxed);
-	OV_ACTIVE.store(overrides_active(&overrides), Ordering::Relaxed);
+	*ensure_override_env().lock().unwrap() = overrides;
 }
 
 /// The process-wide overrides currently in effect (#41).
 pub fn overrides() -> GemmOverrides {
-	ensure_override_env();
-	GemmOverrides {
-		pack_a: pack_policy_from_u8(OV_PACK_A.load(Ordering::Relaxed)),
-		pack_b: pack_policy_from_u8(OV_PACK_B.load(Ordering::Relaxed)),
-		kc: load_pos(&OV_KC),
-		mc: load_pos(&OV_MC),
-		nc: load_pos(&OV_NC),
-		mf: load_pos(&OV_MF),
-		nf: load_pos(&OV_NF),
-	}
+	*ensure_override_env().lock().unwrap()
 }
 
 /// The packing and blocking values actually used by the last product on the calling thread (#41).
@@ -258,6 +191,8 @@ fn record_first_block(pack_a: bool, pack_b: bool, pack_a_fallback: bool, kc: usi
 			pack_a,
 			pack_b,
 			pack_a_fallback,
+			pack_a_mixed: false,
+			pack_b_mixed: false,
 			kc,
 			mc,
 			nc,
@@ -273,6 +208,8 @@ fn record_packed_driver(depth: usize, kc_block: usize) {
 			pack_a: true,
 			pack_b: true,
 			pack_a_fallback: false,
+			pack_a_mixed: false,
+			pack_b_mixed: false,
 			kc: Ord::min(depth, kc_block),
 			mc: 0,
 			nc: 0,
@@ -1478,6 +1415,7 @@ const MAX_SELF_INIT_DOMAINS: usize = 256;
 
 #[cfg(feature = "rayon")]
 struct MilliPar<'a> {
+	ov: GemmOverrides,
 	mr: usize,
 	nr: usize,
 	hyper: usize,
@@ -1699,6 +1637,7 @@ fn milli_par_tiling(
 	sizeof: usize,
 	n_threads: usize,
 	l3_bytes: usize,
+	ov: &GemmOverrides,
 ) -> MilliParTiling {
 	let f = Ord::min(8, depth.div_ceil(64));
 	let l3 = l3_bytes / sizeof / 64 / f;
@@ -1709,7 +1648,6 @@ fn milli_par_tiling(
 	let tall = nrows >= 3 * ncols / 2 && nrows >= l3_block;
 	let wide = ncols >= 2 * nrows;
 
-	let ov = current_overrides();
 	let mut mf = Ord::clamp(nrows.div_ceil(mr).div_ceil(2 * n_threads), 2, 4);
 	if tall {
 		mf = 16 / f;
@@ -1773,6 +1711,7 @@ unsafe impl Millikernel for MilliPar<'_> {
 			self.sizeof,
 			self.n_threads,
 			CACHE_INFO[2].cache_bytes,
+			&self.ov,
 		);
 
 		let n_threads0 = nrows.div_ceil(mf * self.mr);
@@ -2576,7 +2515,8 @@ pub unsafe fn gemm_with_packing(
 	domains: &mut [PackDomain<'_>],
 ) {
 	let width = fork.width().max(1);
-	let required = gemm_packing_bytes(dtype, instr, nrows, ncols, depth);
+	let ov = overrides();
+	let required = gemm_packing_bound_with(dtype, instr, nrows, ncols, depth, &ov);
 	assert!(!domains.is_empty(), "gemm_with_packing: domains must not be empty");
 	let mut expected_start = 0usize;
 	for dom in domains.iter() {
@@ -2600,6 +2540,7 @@ pub unsafe fn gemm_with_packing(
 	// to partition `0..width` with at least `gemm_packing_bytes` bytes per domain.
 	unsafe {
 		gemm_impl(
+			ov,
 			dtype,
 			itype,
 			instr,
@@ -2783,6 +2724,7 @@ pub unsafe fn gemm_team(
 		// packing pages a zero-depth product needs.
 		unsafe {
 			gemm_impl(
+				overrides(),
 				dtype,
 				itype,
 				instr,
@@ -2821,6 +2763,7 @@ pub unsafe fn gemm_team(
 	// `per_domain` have been checked above (member counts are checked before any write).
 	unsafe {
 		gemm_impl(
+			overrides(),
 			dtype,
 			itype,
 			instr,
@@ -2905,6 +2848,7 @@ pub unsafe fn gemm_with_scratch(
 	// SAFETY: Caller upholds the `gemm_with` safety contract.
 	unsafe {
 		gemm_impl(
+			overrides(),
 			dtype, itype, instr, nrows, ncols, depth, dst, dst_rs, dst_cs, dst_row_idx, dst_col_idx, dst_kind, beta, lhs, lhs_rs, lhs_cs,
 			conj_lhs, real_diag, diag_stride, rhs, rhs_rs, rhs_cs, conj_rhs, alpha,
 			fork.width().max(1),
@@ -2991,6 +2935,7 @@ pub unsafe fn gemm_with(
 	// SAFETY: Caller upholds the `gemm_with` safety contract.
 	unsafe {
 		gemm_impl(
+			overrides(),
 			dtype, itype, instr, nrows, ncols, depth, dst, dst_rs, dst_cs, dst_row_idx, dst_col_idx, dst_kind, beta, lhs, lhs_rs, lhs_cs,
 			conj_lhs, real_diag, diag_stride, rhs, rhs_rs, rhs_cs, conj_rhs, alpha,
 			fork.width().max(1),
@@ -3040,6 +2985,7 @@ pub unsafe fn gemm(
 	// SAFETY: Caller upholds the `gemm` safety contract.
 	unsafe {
 		gemm_impl(
+			overrides(),
 			dtype, itype, instr, nrows, ncols, depth, dst, dst_rs, dst_cs, dst_row_idx, dst_col_idx, dst_kind, beta, lhs, lhs_rs, lhs_cs,
 			conj_lhs, real_diag, diag_stride, rhs, rhs_rs, rhs_cs, conj_rhs, alpha,
 			n_threads,
@@ -3102,6 +3048,7 @@ unsafe fn zero_dst(
 
 #[allow(clippy::too_many_arguments)]
 unsafe fn gemm_impl(
+	ov: GemmOverrides,
 	dtype: DType,
 	itype: IType,
 
@@ -3242,14 +3189,14 @@ unsafe fn gemm_impl(
 	let m = nrows;
 	let n = ncols;
 
-	let ov = current_overrides();
+	assert!(n_threads <= 1 || (ov.mc.is_none() && ov.nc.is_none()), "mc/nc overrides require serial execution");
 	let cache = *cache::CACHE_INFO;
 	let l1 = cache[0].cache_bytes / sizeof;
 	let l2 = cache[1].cache_bytes / sizeof;
 	let l3 = cache[2].cache_bytes / sizeof;
 	let kc_block = kc_block_for(&ov, l2);
 
-	let (lhs_size, rhs_size) = pack_pages_for_orientation(dtype, instr, m, n, depth, n_threads > 1);
+	let (lhs_size, rhs_size) = pack_pages_for_orientation(dtype, instr, m, n, depth, n_threads > 1, &ov);
 
 	// The packing memory: `lhs_size + rhs_size` pages, from caller-owned domain slabs
 	// (`gemm_with_packing`), from the caller's stack (`gemm_with_stack`), or lazily grown in
@@ -3365,6 +3312,30 @@ unsafe fn gemm_impl(
 		// and `f` runs on the calling thread: directly when a fork is given, and under spindle's
 		// lock (where `fork` is `None`) otherwise.
 		let fork = ForceSync(fork);
+		let packing = |kc: usize| {
+			let tall = m >= 3 * n / 2 && m >= l3 / 64 / kc.div_ceil(64);
+			let required = !real_diag.0.is_null() || lhs_rs != sizeof as isize;
+			let pack_lhs = match ov.pack_a {
+				PackPolicy::Auto => required || (n > 6 * nr && tall) || (n > 3 * nr * n_threads),
+				PackPolicy::Always => true,
+				PackPolicy::Never => required,
+			};
+			let pack_rhs = match ov.pack_b {
+				PackPolicy::Auto => tall,
+				PackPolicy::Always => true,
+				PackPolicy::Never => false,
+			};
+
+			(pack_lhs, pack_rhs)
+		};
+		let first_kc = depth.min(kc_block);
+		let first_packing = packing(first_kc);
+		let tail_packing = if depth % kc_block == 0 || depth <= kc_block {
+			first_packing
+		} else {
+			packing(depth % kc_block)
+		};
+		let pack_a_fallback = ov.pack_a == PackPolicy::Never && first_packing.0;
 		let mut first_block = true;
 		let mut f = || {
 			let fork = { fork }.0;
@@ -3383,18 +3354,7 @@ unsafe fn gemm_impl(
 				let l3 = l3 / 64 / f;
 
 				let tall = m >= 3 * n / 2 && m >= l3;
-				let auto_pack_lhs = !real_diag.is_null() || (n > 6 * nr && tall) || (n > 3 * nr * n_threads) || lhs_rs != sizeof as isize;
-				let pack_lhs = match ov.pack_a {
-					PackPolicy::Auto => auto_pack_lhs,
-					PackPolicy::Always => true,
-					PackPolicy::Never => !real_diag.is_null() || lhs_rs != sizeof as isize,
-				};
-				let pack_a_fallback = ov.pack_a == PackPolicy::Never && pack_lhs;
-				let pack_rhs = match ov.pack_b {
-					PackPolicy::Auto => tall,
-					PackPolicy::Always => true,
-					PackPolicy::Never => false,
-				};
+				let (pack_lhs, pack_rhs) = if kc == first_kc { first_packing } else { tail_packing };
 
 				let rowmajor = if n_threads > 1 {
 					false
@@ -3439,11 +3399,17 @@ unsafe fn gemm_impl(
 				let plan = if small_colmajor {
 					None
 				} else {
-					Some(plan_chunks(m, n, kc, sizeof, mr, nr, l2, l3, n_threads > 1))
+					Some(plan_chunks(m, n, kc, sizeof, mr, nr, l2, l3, n_threads > 1, &ov))
 				};
 				if first_block {
 					let (mc, nc) = plan.as_ref().map(|(rc, cc, _, _)| (rc[3], cc[3])).unwrap_or((m, n));
 					record_first_block(pack_lhs, pack_rhs, pack_a_fallback, kc, mc, nc);
+					LAST_USED.with(|c| {
+						let mut used = c.get();
+						used.pack_a_mixed = first_packing.0 != tail_packing.0;
+						used.pack_b_mixed = first_packing.1 != tail_packing.1;
+						c.set(used);
+					});
 					first_block = false;
 				}
 				if small_colmajor {
@@ -3509,6 +3475,7 @@ unsafe fn gemm_impl(
 					// `rhs_need`, and caller upholds operand pointer validity.
 					unsafe {
 						kernel_with(
+							ov,
 							n_threads,
 							fork,
 							scratch.as_mut(),
@@ -3851,6 +3818,7 @@ fn plan_chunks(
 	l2_r: usize,
 	l3_r: usize,
 	parallel: bool,
+ov: &GemmOverrides,
 ) -> ([usize; 5], [usize; 5], [isize; 5], [isize; 5]) {
 	let (row_chunk, col_chunk) = if parallel {
 		([m, m, m, l3_r / 16 * 16, mr], [n, n, n, l3_r / 16 * 16, nr])
@@ -3884,7 +3852,6 @@ fn plan_chunks(
 	}
 
 	if !parallel {
-		let ov = current_overrides();
 		if let Some(v) = ov.mc {
 			// The serial blocking knob mc is the innermost macro row block (level 3, just above
 			// mr). Keep the nesting invariant by rounding it to mr and lifting every outer
@@ -3957,7 +3924,7 @@ fn pack_pages_l3_cap(sizeof: usize, nr: usize) -> (usize, usize) {
 /// Shape-dependent `(lhs_pages, rhs_pages)` required for one orientation `(m, n, depth)` of a
 /// product of `dtype` with `instr`, in single-threaded (`parallel == false`) or parallel
 /// (`parallel == true`) execution.
-fn pack_pages_for_orientation(dtype: DType, instr: InstrSet, m: usize, n: usize, depth: usize, parallel: bool) -> (usize, usize) {
+fn pack_pages_for_orientation(dtype: DType, instr: InstrSet, m: usize, n: usize, depth: usize, parallel: bool, ov: &GemmOverrides) -> (usize, usize) {
 	if m == 0 || n == 0 || depth == 0 {
 		return (0, 0);
 	}
@@ -3967,7 +3934,6 @@ fn pack_pages_for_orientation(dtype: DType, instr: InstrSet, m: usize, n: usize,
 	let l1 = cache[0].cache_bytes / sizeof;
 	let l2 = cache[1].cache_bytes / sizeof;
 	let l3 = cache[2].cache_bytes / sizeof;
-	let ov = current_overrides();
 	let kc_block = kc_block_for(&ov, l2);
 	let pack_b_always = ov.pack_b == PackPolicy::Always;
 	let overridden_blocking = !parallel && (ov.mc.is_some() || ov.nc.is_some());
@@ -3992,7 +3958,7 @@ fn pack_pages_for_orientation(dtype: DType, instr: InstrSet, m: usize, n: usize,
 				rhs_bytes = rhs_bytes.max(n.next_multiple_of(nr) * kc * sizeof);
 			}
 		} else {
-			let (row_chunk, col_chunk, packed_lhs_rs, packed_rhs_cs) = plan_chunks(m, n, kc, sizeof, mr, nr, l2_r, l3_r, parallel);
+			let (row_chunk, col_chunk, packed_lhs_rs, packed_rhs_cs) = plan_chunks(m, n, kc, sizeof, mr, nr, l2_r, l3_r, parallel, ov);
 			lhs_bytes = lhs_bytes.max(packed_extent_bytes(m, &row_chunk, &packed_lhs_rs, simd_len, kc, sizeof));
 			if tall || pack_b_always {
 				rhs_bytes = rhs_bytes.max(packed_extent_bytes(n, &col_chunk, &packed_rhs_cs, nr, kc, sizeof));
@@ -4099,7 +4065,7 @@ pub fn gemm_stack_bytes(dtype: DType, instr: InstrSet, nrows: usize, ncols: usiz
 /// branch of [`pack_pages_for_orientation`] with `parallel == false`, is non-decreasing in
 /// `a`, `b` and `k`, and the number of steps does not depend on the shape (at most eight depth
 /// classes, two kernel geometries).
-fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: usize, k: usize) -> (usize, usize) {
+fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: usize, k: usize, ov: &GemmOverrides) -> (usize, usize) {
 	let (sizeof, _) = dtype_layout(dtype);
 	let cache = *cache::CACHE_INFO;
 	let l1 = cache[0].cache_bytes / sizeof;
@@ -4122,7 +4088,6 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 	// rows at its chunk. `row_chunk[1..]` does not depend on `m`. The small column-major path packs `m < l2_r`
 	// rows rounded up to `simd_len`. The packed rhs is the same with columns, and exists only
 	// for a tall product (`m >= l3_r` and `3 n <= 2 m`).
-	let ov = current_overrides();
 	let kc_block = kc_block_for(&ov, l2);
 	let pack_b_always = ov.pack_b == PackPolicy::Always;
 	let kc_max = k.min(kc_block);
@@ -4133,7 +4098,7 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 		let l2_r = l2 / 64 / f;
 		let l3_r = l3 / 64 / f;
 		for &(mr, nr, _) in &geometries {
-			let (row_chunk, col_chunk, _, _) = plan_chunks(1, 1, kc, sizeof, mr, nr, l2_r, l3_r, false);
+			let (row_chunk, col_chunk, _, _) = plan_chunks(1, 1, kc, sizeof, mr, nr, l2_r, l3_r, false, ov);
 			let cap = |chunk: &[usize; 5]| {
 				let c1 = chunk[1];
 				let mut cap = (l3_r / 2).max(c1.saturating_mul(2)).max((l3_r / 2).next_multiple_of(c1));
@@ -4230,11 +4195,15 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 /// hold); large shapes are bounded by the L3-derived blocking. Returns `0` when any argument
 /// is `0`.
 pub fn gemm_stack_bound(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize) -> usize {
+	gemm_stack_bound_with(dtype, instr, nrows, ncols, depth, &overrides())
+}
+
+fn gemm_stack_bound_with(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize, ov: &GemmOverrides) -> usize {
 	if nrows == 0 || ncols == 0 || depth == 0 {
 		return 0;
 	}
-	let (l1, r1) = pack_pages_bound_for_orientation(dtype, instr, nrows, ncols, depth);
-	let (l2, r2) = pack_pages_bound_for_orientation(dtype, instr, ncols, nrows, depth);
+	let (l1, r1) = pack_pages_bound_for_orientation(dtype, instr, nrows, ncols, depth, ov);
+	let (l2, r2) = pack_pages_bound_for_orientation(dtype, instr, ncols, nrows, depth, ov);
 	let pages = (l1 + r1).max(l2 + r2);
 	pages * size_of::<Page>() + (align_of::<Page>() - 1)
 }
@@ -4251,7 +4220,7 @@ pub fn gemm_stack_bound(dtype: DType, instr: InstrSet, nrows: usize, ncols: usiz
 /// for the rhs). Otherwise (an L3 of a few KiB), each level with a stride adds at most one
 /// partial leaf, so `m + mr` rows bound it. The depth classes and the two kernel geometries are
 /// covered as in [`pack_pages_bound_for_orientation`].
-fn pack_pages_par_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: usize, k: usize) -> (usize, usize) {
+fn pack_pages_par_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: usize, k: usize, ov: &GemmOverrides) -> (usize, usize) {
 	let (sizeof, _) = dtype_layout(dtype);
 	let cache = *cache::CACHE_INFO;
 	let l2 = cache[1].cache_bytes / sizeof;
@@ -4259,7 +4228,6 @@ fn pack_pages_par_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize,
 
 	let mut lhs_bytes = 0usize;
 	let mut rhs_bytes = 0usize;
-	let ov = current_overrides();
 	let kc_block = kc_block_for(&ov, l2);
 	let pack_b_always = ov.pack_b == PackPolicy::Always;
 	let kc_max = k.min(kc_block);
@@ -4269,7 +4237,7 @@ fn pack_pages_par_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize,
 		let l2_r = l2 / 64 / f;
 		let l3_r = l3 / 64 / f;
 		for &(mr, nr, _) in &geometries {
-			let (row_chunk, col_chunk, _, _) = plan_chunks(1, 1, kc, sizeof, mr, nr, l2_r, l3_r, true);
+			let (row_chunk, col_chunk, _, _) = plan_chunks(1, 1, kc, sizeof, mr, nr, l2_r, l3_r, true, ov);
 			let extent = |x: usize, c3: usize, leaf: usize| {
 				if c3 > l3_r / 2 {
 					x.min(c3).next_multiple_of(leaf)
@@ -4302,13 +4270,17 @@ fn pack_pages_par_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize,
 /// steps that does not depend on the shape. It covers both orientations and both parallel and
 /// inline execution. Returns `0` when any argument is `0`.
 pub fn gemm_packing_bound(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize) -> usize {
+	gemm_packing_bound_with(dtype, instr, nrows, ncols, depth, &overrides())
+}
+
+fn gemm_packing_bound_with(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize, ov: &GemmOverrides) -> usize {
 	if nrows == 0 || ncols == 0 || depth == 0 {
 		return 0;
 	}
 	let mut pages = 0usize;
 	for (a, b) in [(nrows, ncols), (ncols, nrows)] {
-		let (l, r) = pack_pages_bound_for_orientation(dtype, instr, a, b, depth);
-		let (lp, rp) = pack_pages_par_bound_for_orientation(dtype, instr, a, b, depth);
+		let (l, r) = pack_pages_bound_for_orientation(dtype, instr, a, b, depth, ov);
+		let (lp, rp) = pack_pages_par_bound_for_orientation(dtype, instr, a, b, depth, ov);
 		pages = pages.max(l + r).max(lp + rp);
 	}
 	pages * size_of::<Page>() + (align_of::<Page>() - 1)
@@ -4377,14 +4349,16 @@ pub unsafe fn gemm_with_stack(
 
 	stack: &mut [core::mem::MaybeUninit<u8>],
 ) {
+	let ov = overrides();
 	assert!(
-		stack.len() >= gemm_stack_bytes(dtype, instr, nrows, ncols, depth),
+		stack.len() >= gemm_stack_bound_with(dtype, instr, nrows, ncols, depth, &ov),
 		"gemm_with_stack: the stack is shorter than gemm_stack_bytes"
 	);
 	// SAFETY: Caller upholds the `gemm` safety contract, and `stack` holds at least
 	// `gemm_stack_bytes` bytes.
 	unsafe {
 		gemm_impl(
+			ov,
 			dtype, itype, instr, nrows, ncols, depth, dst, dst_rs, dst_cs, dst_row_idx, dst_col_idx, dst_kind, beta, lhs, lhs_rs, lhs_cs,
 			conj_lhs, real_diag, diag_stride, rhs, rhs_rs, rhs_cs, conj_rhs, alpha,
 			1,
@@ -4430,6 +4404,7 @@ pub unsafe fn kernel(
 	// SAFETY: Caller upholds the `kernel` safety contract.
 	unsafe {
 		kernel_with(
+			overrides(),
 			n_threads,
 			None,
 			None,
@@ -4468,6 +4443,7 @@ pub unsafe fn kernel(
 /// for the call.
 #[allow(clippy::too_many_arguments)]
 unsafe fn kernel_with(
+	ov: GemmOverrides,
 	n_threads: usize,
 	fork: Option<&dyn Fork>,
 	scratch: Option<&mut MilliScratch<'_>>,
@@ -4601,6 +4577,7 @@ unsafe fn kernel_with(
 						};
 
 					MilliPar {
+						ov,
 						mr,
 						nr,
 						sizeof,
@@ -7030,8 +7007,8 @@ mod packing_storage_tests {
 		for instr in [InstrSet::Avx256, InstrSet::Avx512] {
 			for dtype in [DType::F32, DType::F64, DType::C32, DType::C64] {
 				for (m, n, k) in [(1, 1, 1), (64, 64, 64), (256, 128, 96), (512, 512, 512), (4096, 64, 576)] {
-					let (l1, r1) = pack_pages_for_orientation(dtype, instr, m, n, k, false);
-					let (l2p, r2p) = pack_pages_for_orientation(dtype, instr, n, m, k, false);
+					let (l1, r1) = pack_pages_for_orientation(dtype, instr, m, n, k, false, &GemmOverrides::default());
+					let (l2p, r2p) = pack_pages_for_orientation(dtype, instr, n, m, k, false, &GemmOverrides::default());
 					let exact = (l1 + r1).max(l2p + r2p) * size_of::<Page>() + (align_of::<Page>() - 1);
 					let got = gemm_stack_bytes(dtype, instr, m, n, k);
 					assert!(got >= exact, "{dtype:?} {instr:?} {m}x{n}x{k}: {got} < exact {exact}");
@@ -7061,13 +7038,13 @@ mod packing_storage_tests {
 				for (i, &m) in dims.iter().enumerate() {
 					for (j, &n) in dims.iter().enumerate() {
 						for (l, &k) in depths.iter().enumerate() {
-							let (l1, r1) = pack_pages_for_orientation(dtype, instr, m, n, k, false);
-							let (l2, r2) = pack_pages_for_orientation(dtype, instr, n, m, k, false);
+							let (l1, r1) = pack_pages_for_orientation(dtype, instr, m, n, k, false, &GemmOverrides::default());
+							let (l2, r2) = pack_pages_for_orientation(dtype, instr, n, m, k, false, &GemmOverrides::default());
 							let exact_stack = (l1 + r1).max(l2 + r2) * size_of::<Page>() + pad;
 							let mut exact_pack_pages = 0usize;
 							for parallel in [false, true] {
-								let (a, b) = pack_pages_for_orientation(dtype, instr, m, n, k, parallel);
-								let (c, d) = pack_pages_for_orientation(dtype, instr, n, m, k, parallel);
+								let (a, b) = pack_pages_for_orientation(dtype, instr, m, n, k, parallel, &GemmOverrides::default());
+								let (c, d) = pack_pages_for_orientation(dtype, instr, n, m, k, parallel, &GemmOverrides::default());
 								exact_pack_pages = exact_pack_pages.max(a + b).max(c + d);
 							}
 							let exact_pack = exact_pack_pages * size_of::<Page>() + pad;
@@ -7434,28 +7411,28 @@ mod tests_milli_par_tiling {
 				let block_rows = l3_rows / 16 * 16;
 
 				// A tall block of the exact height `gemm_impl` hands to `MilliPar::call`.
-				let tall = milli_par_tiling(block_rows, 32, depth, mr, nr, sizeof, n_threads, l3_bytes);
+				let tall = milli_par_tiling(block_rows, 32, depth, mr, nr, sizeof, n_threads, l3_bytes, &GemmOverrides::default());
 				assert!(tall.tall, "expected tall=true for l3_bytes={l3_bytes}, depth={depth}, block_rows={block_rows}");
 				assert!(!tall.wide);
 				assert_eq!(tall.mf, 16 / expected_f);
 				assert_eq!(tall.nf, 32 / nr);
 
 				// Same height, square shape (`nrows < 3 * ncols / 2`): tall must stay false.
-				let square = milli_par_tiling(block_rows, block_rows, depth, mr, nr, sizeof, n_threads, l3_bytes);
+				let square = milli_par_tiling(block_rows, block_rows, depth, mr, nr, sizeof, n_threads, l3_bytes, &GemmOverrides::default());
 				assert!(!square.tall, "square full-L3 block must not trigger tall");
 				assert!(!square.wide);
 
 				// Same height, just below the 3/2 aspect ratio boundary: tall must stay false.
 				let ncols_too_wide = (2 * block_rows) / 3 + 2;
-				let not_tall_enough = milli_par_tiling(block_rows, ncols_too_wide, depth, mr, nr, sizeof, n_threads, l3_bytes);
+				let not_tall_enough = milli_par_tiling(block_rows, ncols_too_wide, depth, mr, nr, sizeof, n_threads, l3_bytes, &GemmOverrides::default());
 				assert!(!not_tall_enough.tall);
 
 				// Tall aspect ratio, one row short of the L3 block threshold: tall must stay false.
-				let short_tall = milli_par_tiling(block_rows - 1, 32, depth, mr, nr, sizeof, n_threads, l3_bytes);
+				let short_tall = milli_par_tiling(block_rows - 1, 32, depth, mr, nr, sizeof, n_threads, l3_bytes, &GemmOverrides::default());
 				assert!(!short_tall.tall);
 
 				// Wide block: wide=true, tall=false, mf=2.
-				let wide = milli_par_tiling(64, 128, depth, mr, nr, sizeof, n_threads, l3_bytes);
+				let wide = milli_par_tiling(64, 128, depth, mr, nr, sizeof, n_threads, l3_bytes, &GemmOverrides::default());
 				assert!(!wide.tall);
 				assert!(wide.wide);
 				assert_eq!(wide.mf, 2);
@@ -7478,7 +7455,7 @@ mod tests_milli_par_tiling {
 		let block_rows = (l3_bytes / sizeof / 64 / 8) / 16 * 16;
 		let ncols = 16usize;
 
-		let tiling = milli_par_tiling(block_rows, ncols, depth, 12, 4, sizeof, 2, l3_bytes);
+		let tiling = milli_par_tiling(block_rows, ncols, depth, 12, 4, sizeof, 2, l3_bytes, &GemmOverrides::default());
 		assert!(tiling.tall, "test shape must reach the tall branch");
 		assert_eq!(tiling.mf, 2);
 
@@ -7521,7 +7498,7 @@ mod tests_milli_par_tiling {
 				for &(m, n, k) in &shapes {
 					let kc = Ord::min(k, DEPTH_BLOCK);
 					assert!(
-						!milli_par_tiling(m, n, kc, mr, nr, sizeof, 4, l3_bytes).tall,
+						!milli_par_tiling(m, n, kc, mr, nr, sizeof, 4, l3_bytes, &GemmOverrides::default()).tall,
 						"{dtype:?} {m}x{n}x{k} unexpectedly hit tall",
 					);
 					let serial = run_gemm(dtype, instr, m, n, k, None);
