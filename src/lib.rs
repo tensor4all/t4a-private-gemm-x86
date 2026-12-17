@@ -44,7 +44,9 @@ pub enum PackPolicy {
 /// `PRIVATE_GEMM_X86_PACK_A` / `_PACK_B` (`auto`, `always`, `never`) and
 /// `PRIVATE_GEMM_X86_KC` / `_MC` / `_NC` / `_MF` / `_NF` (positive integers), which are read
 /// once per process on first use and can be pre-read by [`init`]. A later [`set_overrides`]
-/// overrides the environment values.
+/// overrides the environment values. Setting any of `pack_a`, `pack_b`, `kc`, `mc` or `nc`
+/// bypasses the specialized single-thread AVX2 packed f64/f32 drivers so the override applies to
+/// the general driver; `mf`/`nf` only affect the parallel job grid.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct GemmOverrides {
 	pub pack_a: PackPolicy,
@@ -59,13 +61,14 @@ pub struct GemmOverrides {
 /// The values that a product actually used, as reported by [`last_used`] (#41).
 ///
 /// `pack_a_fallback` is true when `pack_a = Never` was requested but the operand could not be
-/// read unpacked (non-unit stride or a diagonal vector), so it was packed anyway.
+/// read unpacked (non-unit stride or a diagonal vector), so it was packed anyway. `kc`, `mc`,
+/// `nc`, `mf` and `nf` are the effective values; `mc`/`nc` are `0` only on the specialized
+/// single-thread AVX2 packed f64/f32 driver, which owns its own blocking.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct UsedSettings {
 	pub pack_a: bool,
 	pub pack_b: bool,
 	pub pack_a_fallback: bool,
-	pub pack_b_fallback: bool,
 	pub kc: usize,
 	pub mc: usize,
 	pub nc: usize,
@@ -89,7 +92,6 @@ thread_local! {
 			pack_a: false,
 			pack_b: false,
 			pack_a_fallback: false,
-			pack_b_fallback: false,
 			kc: 0,
 			mc: 0,
 			nc: 0,
@@ -107,6 +109,16 @@ fn overrides_active(o: &GemmOverrides) -> bool {
 		|| o.nc.is_some()
 		|| o.mf.is_some()
 		|| o.nf.is_some()
+}
+
+fn serial_overrides_active(o: &GemmOverrides) -> bool {
+	o.pack_a != PackPolicy::Auto || o.pack_b != PackPolicy::Auto || o.kc.is_some() || o.mc.is_some() || o.nc.is_some()
+}
+
+fn kc_block_for(o: &GemmOverrides, l2_elems: usize) -> usize {
+	// plan_chunks needs l2_r >= 2 to round nested chunks; a huge kc must not divide that to zero.
+	let max_kc = (l2_elems / 128).max(1).saturating_mul(64);
+	o.kc.unwrap_or(DEPTH_BLOCK).min(max_kc.max(64))
 }
 
 fn current_overrides() -> GemmOverrides {
@@ -232,24 +244,32 @@ pub fn last_used() -> UsedSettings {
 	LAST_USED.with(|c| c.get())
 }
 
-fn record_first_block(pack_a: bool, pack_b: bool, pack_a_fallback: bool, pack_b_fallback: bool, kc: usize, mc: usize, nc: usize, serial: bool) {
-	let (mf, nf) = if serial {
-		(1, 1)
-	} else {
-		let prev = LAST_USED.with(|c| c.get());
-		(prev.mf, prev.nf)
-	};
+fn record_first_block(pack_a: bool, pack_b: bool, pack_a_fallback: bool, kc: usize, mc: usize, nc: usize) {
 	LAST_USED.with(|c| {
 		c.set(UsedSettings {
 			pack_a,
 			pack_b,
 			pack_a_fallback,
-			pack_b_fallback,
 			kc,
 			mc,
 			nc,
-			mf,
-			nf,
+			mf: 1,
+			nf: 1,
+		})
+	});
+}
+
+fn record_packed_driver(depth: usize, kc_block: usize) {
+	LAST_USED.with(|c| {
+		c.set(UsedSettings {
+			pack_a: true,
+			pack_b: true,
+			pack_a_fallback: false,
+			kc: Ord::min(depth, kc_block),
+			mc: 0,
+			nc: 0,
+			mf: 1,
+			nf: 1,
 		})
 	});
 }
@@ -3215,14 +3235,11 @@ unsafe fn gemm_impl(
 	let n = ncols;
 
 	let ov = current_overrides();
-	let kc_block = ov.kc.unwrap_or(DEPTH_BLOCK).max(1);
-	let kc = Ord::min(depth, kc_block);
-
 	let cache = *cache::CACHE_INFO;
-
 	let l1 = cache[0].cache_bytes / sizeof;
 	let l2 = cache[1].cache_bytes / sizeof;
 	let l3 = cache[2].cache_bytes / sizeof;
+	let kc_block = kc_block_for(&ov, l2);
 
 	let (lhs_size, rhs_size) = pack_pages_for_orientation(dtype, instr, m, n, depth, n_threads > 1);
 
@@ -3246,7 +3263,7 @@ unsafe fn gemm_impl(
 		// 128 L2 elements for every admitted family (32 MiB of input; f32 is
 		// level below 224^3 and wins above it).
 		if instr == InstrSet::Avx256
-			&& !overrides_active(&ov)
+			&& !serial_overrides_active(&ov)
 			&& n_threads == 1
 			&& dst_kind == DstKind::Full
 			&& dst_row_idx.is_null()
@@ -3288,6 +3305,7 @@ unsafe fn gemm_impl(
 							l2,
 						);
 						if used {
+							record_packed_driver(depth, kc_block);
 							return;
 						}
 					}
@@ -3320,6 +3338,7 @@ unsafe fn gemm_impl(
 						l2,
 					);
 					if used {
+						record_packed_driver(depth, kc_block);
 						return;
 					}
 				},
@@ -3368,7 +3387,6 @@ unsafe fn gemm_impl(
 					PackPolicy::Always => true,
 					PackPolicy::Never => false,
 				};
-				let pack_b_fallback = false;
 
 				let rowmajor = if n_threads > 1 {
 					false
@@ -3417,16 +3435,7 @@ unsafe fn gemm_impl(
 				};
 				if first_block {
 					let (mc, nc) = plan.as_ref().map(|(rc, cc, _, _)| (rc[3], cc[3])).unwrap_or((m, n));
-					record_first_block(
-						pack_lhs,
-						pack_rhs,
-						pack_a_fallback,
-						pack_b_fallback,
-						kc,
-						mc,
-						nc,
-						n_threads <= 1,
-					);
+					record_first_block(pack_lhs, pack_rhs, pack_a_fallback, kc, mc, nc);
 					first_block = false;
 				}
 				if small_colmajor {
@@ -3951,7 +3960,7 @@ fn pack_pages_for_orientation(dtype: DType, instr: InstrSet, m: usize, n: usize,
 	let l2 = cache[1].cache_bytes / sizeof;
 	let l3 = cache[2].cache_bytes / sizeof;
 	let ov = current_overrides();
-	let kc_block = ov.kc.unwrap_or(DEPTH_BLOCK).max(1);
+	let kc_block = kc_block_for(&ov, l2);
 	let pack_b_always = ov.pack_b == PackPolicy::Always;
 	let overridden_blocking = !parallel && (ov.mc.is_some() || ov.nc.is_some());
 
@@ -4106,7 +4115,7 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 	// rows rounded up to `simd_len`. The packed rhs is the same with columns, and exists only
 	// for a tall product (`m >= l3_r` and `3 n <= 2 m`).
 	let ov = current_overrides();
-	let kc_block = ov.kc.unwrap_or(DEPTH_BLOCK).max(1);
+	let kc_block = kc_block_for(&ov, l2);
 	let pack_b_always = ov.pack_b == PackPolicy::Always;
 	let kc_max = k.min(kc_block);
 	// Avx512 f64 switches geometry at 48 rows; both are covered.
@@ -4243,7 +4252,7 @@ fn pack_pages_par_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize,
 	let mut lhs_bytes = 0usize;
 	let mut rhs_bytes = 0usize;
 	let ov = current_overrides();
-	let kc_block = ov.kc.unwrap_or(DEPTH_BLOCK).max(1);
+	let kc_block = kc_block_for(&ov, l2);
 	let pack_b_always = ov.pack_b == PackPolicy::Always;
 	let kc_max = k.min(kc_block);
 	let geometries = [kernel_geometry(instr, dtype, 0), kernel_geometry(instr, dtype, usize::MAX)];

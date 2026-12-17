@@ -1,9 +1,9 @@
 //! Run-time packing and blocking overrides (#41).
 //!
 //! The override is process-wide, so this binary holds one test that exercises the default
-//! checksum and every forced setting in sequence. The default checksums were recorded on
-//! `f1c1946` before the override existed; they prove the no-override path is bit-for-bit
-//! unchanged on fixed inputs.
+//! checksum and every forced setting in sequence. The default checksums were recorded from
+//! `main@f1c1946` before the override code was added; they pin the no-override path to
+//! bit-for-bit identical outputs on fixed inputs.
 
 #![cfg(target_arch = "x86_64")]
 
@@ -244,7 +244,10 @@ fn default_is_unchanged_and_overrides_are_observable_and_accurate() {
 			assert_eq!(used.pack_a, pa != PackPolicy::Never, "pack_a used for {pa:?}");
 			assert_eq!(used.pack_b, pb == PackPolicy::Always, "pack_b used for {pb:?}");
 			assert!(!used.pack_a_fallback);
-			assert!(!used.pack_b_fallback);
+			// Packing only copies panels; the arithmetic order is identical, so bits match auto.
+			let auto_bits: Vec<u64> = auto.iter().map(|v| v.to_bits()).collect();
+			let got_bits: Vec<u64> = got.iter().map(|v| v.to_bits()).collect();
+			assert_eq!(got_bits, auto_bits, "pack_a={pa:?} pack_b={pb:?} differs from auto");
 		}
 	}
 
@@ -322,6 +325,42 @@ fn default_is_unchanged_and_overrides_are_observable_and_accurate() {
 	check_close(&dst, &want_par, 64, "parallel pack always");
 	let used = last_used();
 	assert!(used.pack_a && used.pack_b);
+
+	// 3c. Tall product: auto packs B (rowmajor path), Always and Never agree bitwise with auto,
+	// including Always A with the forced rowmajor pack flag.
+	let tall_m = 1_000_000usize;
+	let tall_n = 8usize;
+	let tall_k = 8usize;
+	let auto_tall = run_f64(InstrSet::Avx256, tall_m, tall_n, tall_k, 1);
+	set(GemmOverrides::default());
+	let _ = run_f64(InstrSet::Avx256, tall_m, tall_n, tall_k, 1);
+	let used_tall = last_used();
+	if used_tall.pack_b {
+		let auto_bits: Vec<u64> = auto_tall.iter().map(|v| v.to_bits()).collect();
+		for (pa, pb) in [
+			(PackPolicy::Auto, PackPolicy::Always),
+			(PackPolicy::Auto, PackPolicy::Never),
+			(PackPolicy::Always, PackPolicy::Auto),
+			(PackPolicy::Never, PackPolicy::Auto),
+		] {
+			set(GemmOverrides {
+				pack_a: pa,
+				pack_b: pb,
+				..GemmOverrides::default()
+			});
+			let got = run_f64(InstrSet::Avx256, tall_m, tall_n, tall_k, 1);
+			let got_bits: Vec<u64> = got.iter().map(|v| v.to_bits()).collect();
+			assert_eq!(got_bits, auto_bits, "tall pack_a={pa:?} pack_b={pb:?} differs from auto");
+			let used = last_used();
+			// For this tall, narrow shape auto leaves A unpacked (n=8 <= 3*nr) and packs B.
+			let expect_a = pa == PackPolicy::Always;
+			let expect_b = pb != PackPolicy::Never;
+			assert_eq!(used.pack_a, expect_a, "tall pack_a={pa:?}");
+			assert_eq!(used.pack_b, expect_b, "tall pack_b={pb:?}");
+		}
+	} else {
+		println!("skip tall checks: 1_000_000 x 8 x 8 is not tall on this host");
+	}
 
 	// 4. Numeric blocking overrides reach the kernel and the accessor.
 	set(GemmOverrides {
