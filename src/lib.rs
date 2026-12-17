@@ -17,6 +17,243 @@ use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use cache::CACHE_INFO;
 
+/// Run-time packing policy for operand A or B: `Auto` keeps the crate's shape rule,
+/// `Always` packs that operand, `Never` leaves it unpacked where the microkernel can read it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PackPolicy {
+	/// Use the built-in shape rule (unchanged default).
+	#[default]
+	Auto,
+	/// Pack the operand on every product.
+	Always,
+	/// Do not pack the operand. For A this falls back to packing when the operand is not unit
+	/// stride or a diagonal vector is present; [`UsedSettings`] reports that fallback.
+	Never,
+}
+
+/// Process-wide run-time overrides for operand packing and cache blocking (#41).
+///
+/// All fields default to `Auto`/`None`, which is bit-for-bit the built-in behaviour. Blocking
+/// values (`kc`, `mc`, `nc`, `mf`, `nf`) are positive element counts; `None` keeps the automatic
+/// value. `kc` is the contraction depth block (default 512), `mc`/`nc` replace the innermost
+/// macro row/column block of the serial [`plan_chunks`] hierarchy (rounded to a multiple of
+/// `mr`/`nr`; the parallel plan keeps its domain-safe L3 tiling), and `mf`/`nf` replace the
+/// parallel job-grid factors of the rayon path. `Some(0)` is rejected by [`set_overrides`].
+///
+/// Set them programmatically with [`set_overrides`], or through the environment variables
+/// `PRIVATE_GEMM_X86_PACK_A` / `_PACK_B` (`auto`, `always`, `never`) and
+/// `PRIVATE_GEMM_X86_KC` / `_MC` / `_NC` / `_MF` / `_NF` (positive integers), which are read
+/// once per process on first use and can be pre-read by [`init`]. A later [`set_overrides`]
+/// overrides the environment values.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct GemmOverrides {
+	pub pack_a: PackPolicy,
+	pub pack_b: PackPolicy,
+	pub kc: Option<usize>,
+	pub mc: Option<usize>,
+	pub nc: Option<usize>,
+	pub mf: Option<usize>,
+	pub nf: Option<usize>,
+}
+
+/// The values that a product actually used, as reported by [`last_used`] (#41).
+///
+/// `pack_a_fallback` is true when `pack_a = Never` was requested but the operand could not be
+/// read unpacked (non-unit stride or a diagonal vector), so it was packed anyway.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct UsedSettings {
+	pub pack_a: bool,
+	pub pack_b: bool,
+	pub pack_a_fallback: bool,
+	pub pack_b_fallback: bool,
+	pub kc: usize,
+	pub mc: usize,
+	pub nc: usize,
+	pub mf: usize,
+	pub nf: usize,
+}
+
+static OV_PACK_A: AtomicU8 = AtomicU8::new(0);
+static OV_PACK_B: AtomicU8 = AtomicU8::new(0);
+static OV_KC: AtomicUsize = AtomicUsize::new(0);
+static OV_MC: AtomicUsize = AtomicUsize::new(0);
+static OV_NC: AtomicUsize = AtomicUsize::new(0);
+static OV_MF: AtomicUsize = AtomicUsize::new(0);
+static OV_NF: AtomicUsize = AtomicUsize::new(0);
+static OV_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static OV_ENV: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+thread_local! {
+	static LAST_USED: core::cell::Cell<UsedSettings> = const {
+		core::cell::Cell::new(UsedSettings {
+			pack_a: false,
+			pack_b: false,
+			pack_a_fallback: false,
+			pack_b_fallback: false,
+			kc: 0,
+			mc: 0,
+			nc: 0,
+			mf: 0,
+			nf: 0,
+		})
+	};
+}
+
+fn overrides_active(o: &GemmOverrides) -> bool {
+	o.pack_a != PackPolicy::Auto
+		|| o.pack_b != PackPolicy::Auto
+		|| o.kc.is_some()
+		|| o.mc.is_some()
+		|| o.nc.is_some()
+		|| o.mf.is_some()
+		|| o.nf.is_some()
+}
+
+fn current_overrides() -> GemmOverrides {
+	ensure_override_env();
+	if !OV_ACTIVE.load(Ordering::Relaxed) {
+		return GemmOverrides::default();
+	}
+	overrides()
+}
+
+fn pack_policy_from_u8(v: u8) -> PackPolicy {
+	match v {
+		1 => PackPolicy::Always,
+		2 => PackPolicy::Never,
+		_ => PackPolicy::Auto,
+	}
+}
+
+fn pack_policy_to_u8(p: PackPolicy) -> u8 {
+	match p {
+		PackPolicy::Auto => 0,
+		PackPolicy::Always => 1,
+		PackPolicy::Never => 2,
+	}
+}
+
+fn parse_pack_policy(s: &str) -> Option<PackPolicy> {
+	match s.to_ascii_lowercase().as_str() {
+		"auto" => Some(PackPolicy::Auto),
+		"always" => Some(PackPolicy::Always),
+		"never" => Some(PackPolicy::Never),
+		_ => None,
+	}
+}
+
+fn parse_positive_usize(s: &str) -> Option<usize> {
+	s.trim().parse::<usize>().ok().filter(|&v| v > 0)
+}
+
+fn ensure_override_env() {
+	OV_ENV.get_or_init(|| {
+		let pack = |name: &str| std::env::var(name).ok().as_deref().and_then(parse_pack_policy);
+		let num = |name: &str| std::env::var(name).ok().as_deref().and_then(parse_positive_usize);
+		if let Some(v) = pack("PRIVATE_GEMM_X86_PACK_A") {
+			OV_PACK_A.store(pack_policy_to_u8(v), Ordering::Relaxed);
+		}
+		if let Some(v) = pack("PRIVATE_GEMM_X86_PACK_B") {
+			OV_PACK_B.store(pack_policy_to_u8(v), Ordering::Relaxed);
+		}
+		if let Some(v) = num("PRIVATE_GEMM_X86_KC") {
+			OV_KC.store(v, Ordering::Relaxed);
+		}
+		if let Some(v) = num("PRIVATE_GEMM_X86_MC") {
+			OV_MC.store(v, Ordering::Relaxed);
+		}
+		if let Some(v) = num("PRIVATE_GEMM_X86_NC") {
+			OV_NC.store(v, Ordering::Relaxed);
+		}
+		if let Some(v) = num("PRIVATE_GEMM_X86_MF") {
+			OV_MF.store(v, Ordering::Relaxed);
+		}
+		if let Some(v) = num("PRIVATE_GEMM_X86_NF") {
+			OV_NF.store(v, Ordering::Relaxed);
+		}
+		OV_ACTIVE.store(
+			OV_PACK_A.load(Ordering::Relaxed) != 0
+				|| OV_PACK_B.load(Ordering::Relaxed) != 0
+				|| OV_KC.load(Ordering::Relaxed) != 0
+				|| OV_MC.load(Ordering::Relaxed) != 0
+				|| OV_NC.load(Ordering::Relaxed) != 0
+				|| OV_MF.load(Ordering::Relaxed) != 0
+				|| OV_NF.load(Ordering::Relaxed) != 0,
+			Ordering::Relaxed,
+		);
+	});
+}
+
+fn load_pos(atomic: &AtomicUsize) -> Option<usize> {
+	match atomic.load(Ordering::Relaxed) {
+		0 => None,
+		v => Some(v),
+	}
+}
+
+/// Set the process-wide packing and blocking overrides (#41).
+///
+/// # Panics
+///
+/// If any numeric override is `Some(0)`; use `None` for the automatic value.
+pub fn set_overrides(overrides: GemmOverrides) {
+	assert!(overrides.kc != Some(0), "kc override must be positive or None");
+	assert!(overrides.mc != Some(0), "mc override must be positive or None");
+	assert!(overrides.nc != Some(0), "nc override must be positive or None");
+	assert!(overrides.mf != Some(0), "mf override must be positive or None");
+	assert!(overrides.nf != Some(0), "nf override must be positive or None");
+	ensure_override_env();
+	OV_PACK_A.store(pack_policy_to_u8(overrides.pack_a), Ordering::Relaxed);
+	OV_PACK_B.store(pack_policy_to_u8(overrides.pack_b), Ordering::Relaxed);
+	OV_KC.store(overrides.kc.unwrap_or(0), Ordering::Relaxed);
+	OV_MC.store(overrides.mc.unwrap_or(0), Ordering::Relaxed);
+	OV_NC.store(overrides.nc.unwrap_or(0), Ordering::Relaxed);
+	OV_MF.store(overrides.mf.unwrap_or(0), Ordering::Relaxed);
+	OV_NF.store(overrides.nf.unwrap_or(0), Ordering::Relaxed);
+	OV_ACTIVE.store(overrides_active(&overrides), Ordering::Relaxed);
+}
+
+/// The process-wide overrides currently in effect (#41).
+pub fn overrides() -> GemmOverrides {
+	ensure_override_env();
+	GemmOverrides {
+		pack_a: pack_policy_from_u8(OV_PACK_A.load(Ordering::Relaxed)),
+		pack_b: pack_policy_from_u8(OV_PACK_B.load(Ordering::Relaxed)),
+		kc: load_pos(&OV_KC),
+		mc: load_pos(&OV_MC),
+		nc: load_pos(&OV_NC),
+		mf: load_pos(&OV_MF),
+		nf: load_pos(&OV_NF),
+	}
+}
+
+/// The packing and blocking values actually used by the last product on the calling thread (#41).
+pub fn last_used() -> UsedSettings {
+	LAST_USED.with(|c| c.get())
+}
+
+fn record_first_block(pack_a: bool, pack_b: bool, pack_a_fallback: bool, pack_b_fallback: bool, kc: usize, mc: usize, nc: usize, serial: bool) {
+	let (mf, nf) = if serial {
+		(1, 1)
+	} else {
+		let prev = LAST_USED.with(|c| c.get());
+		(prev.mf, prev.nf)
+	};
+	LAST_USED.with(|c| {
+		c.set(UsedSettings {
+			pack_a,
+			pack_b,
+			pack_a_fallback,
+			pack_b_fallback,
+			kc,
+			mc,
+			nc,
+			mf,
+			nf,
+		})
+	});
+}
+
 /// The one way Rust calls into the generated assembly: the indirect call, then `vzeroupper`.
 ///
 /// The kernels use `ymm`/`zmm` registers and return with the upper vector state dirty; left that
@@ -123,6 +360,7 @@ mod packed_avx2_f32;
 #[inline]
 pub fn init() {
 	cache::init();
+	ensure_override_env();
 	#[cfg(feature = "rayon")]
 	strip_claim_enabled();
 	#[cfg(feature = "rayon")]
@@ -432,6 +670,9 @@ const FLAGS_CONJ_NEQ: usize = 1 << 2;
 const FLAGS_LOWER: usize = 1 << 3;
 const FLAGS_UPPER: usize = 1 << 4;
 const FLAGS_32BIT_IDX: usize = 1 << 5;
+/// Set only by a run-time PackPolicy::Always for A so every millikernel actually copies the
+/// panel into the packed buffer even when the microkernel could read it unpacked.
+const FLAGS_PACK_A_FORCE: usize = 1 << 6;
 const FLAGS_CPLX: usize = 1 << 62;
 const FLAGS_ROWMAJOR: usize = 1 << 63;
 
@@ -609,7 +850,12 @@ pub unsafe fn millikernel_rowmajor(
                 ($($lhs: ident)?) => {{
                     $({
                         let _ = $lhs;
-                        if lhs != packed_lhs && !lhs.is_null() && (!milli.micro.diag_ptr.is_null() || milli.micro.lhs_rs != sizeof as isize) {
+                        if lhs != packed_lhs
+                            && !lhs.is_null()
+                            && (!milli.micro.diag_ptr.is_null()
+                                || milli.micro.lhs_rs != sizeof as isize
+                                || milli.micro.flags & FLAGS_PACK_A_FORCE != 0)
+                        {
                             pack_lhs(pack, milli, Ord::min(nrows, mr), packed_lhs, lhs, sizeof);
                             lhs = null();
                         }
@@ -737,7 +983,12 @@ pub unsafe fn millikernel_colmajor(
                         let row_chunk = Ord::min(nrows, mr);
                         let col_chunk = Ord::min(ncols, nr);
 
-                        if lhs != packed_lhs && !lhs.is_null() && (!milli.micro.diag_ptr.is_null() || milli.micro.lhs_rs != sizeof as isize) {
+                        if lhs != packed_lhs
+                            && !lhs.is_null()
+                            && (!milli.micro.diag_ptr.is_null()
+                                || milli.micro.lhs_rs != sizeof as isize
+                                || milli.micro.flags & FLAGS_PACK_A_FORCE != 0)
+                        {
                             pack_lhs(pack, milli, row_chunk, packed_lhs, lhs, sizeof);
                             lhs = null();
                         }
@@ -941,7 +1192,12 @@ pub unsafe fn millikernel_par(
 			}
 
 			unsafe {
-				if lhs != packed_lhs && !lhs.is_null() && (!milli.micro.diag_ptr.is_null() || milli.micro.lhs_rs != sizeof as isize) {
+				if lhs != packed_lhs
+					&& !lhs.is_null()
+					&& (!milli.micro.diag_ptr.is_null()
+						|| milli.micro.lhs_rs != sizeof as isize
+						|| milli.micro.flags & FLAGS_PACK_A_FORCE != 0)
+				{
 					pack_lhs(pack, milli, row_chunk, packed_lhs, lhs, sizeof);
 
 					lhs = null();
@@ -1425,6 +1681,7 @@ fn milli_par_tiling(
 	let tall = nrows >= 3 * ncols / 2 && nrows >= l3_block;
 	let wide = ncols >= 2 * nrows;
 
+	let ov = current_overrides();
 	let mut mf = Ord::clamp(nrows.div_ceil(mr).div_ceil(2 * n_threads), 2, 4);
 	if tall {
 		mf = 16 / f;
@@ -1432,7 +1689,19 @@ fn milli_par_tiling(
 	if wide {
 		mf = 2;
 	}
-	let nf = 32 / nr;
+	let mut nf = 32 / nr;
+	if let Some(v) = ov.mf {
+		mf = v;
+	}
+	if let Some(v) = ov.nf {
+		nf = v;
+	}
+	LAST_USED.with(|c| {
+		let mut u = c.get();
+		u.mf = mf;
+		u.nf = nf;
+		c.set(u);
+	});
 
 	MilliParTiling { tall, wide, mf, nf }
 }
@@ -1800,7 +2069,7 @@ unsafe fn kernel_imp(
 			pos.row = row;
 			pos.col = col;
 
-			if is_packed_lhs && lhs != packed_lhs {
+			if is_packed_lhs && lhs != packed_lhs && milli.micro.flags & FLAGS_PACK_A_FORCE == 0 {
 				lhs = null();
 			}
 			if is_packed_rhs && rhs != packed_rhs {
@@ -2945,7 +3214,9 @@ unsafe fn gemm_impl(
 	let m = nrows;
 	let n = ncols;
 
-	let kc = Ord::min(depth, DEPTH_BLOCK);
+	let ov = current_overrides();
+	let kc_block = ov.kc.unwrap_or(DEPTH_BLOCK).max(1);
+	let kc = Ord::min(depth, kc_block);
 
 	let cache = *cache::CACHE_INFO;
 
@@ -2975,6 +3246,7 @@ unsafe fn gemm_impl(
 		// 128 L2 elements for every admitted family (32 MiB of input; f32 is
 		// level below 224^3 and wins above it).
 		if instr == InstrSet::Avx256
+			&& !overrides_active(&ov)
 			&& n_threads == 1
 			&& dst_kind == DstKind::Full
 			&& dst_row_idx.is_null()
@@ -3066,6 +3338,7 @@ unsafe fn gemm_impl(
 		// and `f` runs on the calling thread: directly when a fork is given, and under spindle's
 		// lock (where `fork` is `None`) otherwise.
 		let fork = ForceSync(fork);
+		let mut first_block = true;
 		let mut f = || {
 			let fork = { fork }.0;
 			let mut k = 0;
@@ -3075,7 +3348,7 @@ unsafe fn gemm_impl(
 			let mut real_diag = { real_diag }.0;
 			let dst = { dst }.0;
 			while k < depth {
-				let kc = Ord::min(depth - k, kc);
+				let kc = Ord::min(depth - k, kc_block);
 
 				let f = kc.div_ceil(64);
 				let l1 = l1 / 64 / f;
@@ -3083,8 +3356,19 @@ unsafe fn gemm_impl(
 				let l3 = l3 / 64 / f;
 
 				let tall = m >= 3 * n / 2 && m >= l3;
-				let pack_lhs = !real_diag.is_null() || (n > 6 * nr && tall) || (n > 3 * nr * n_threads) || lhs_rs != sizeof as isize;
-				let pack_rhs = tall;
+				let auto_pack_lhs = !real_diag.is_null() || (n > 6 * nr && tall) || (n > 3 * nr * n_threads) || lhs_rs != sizeof as isize;
+				let pack_lhs = match ov.pack_a {
+					PackPolicy::Auto => auto_pack_lhs,
+					PackPolicy::Always => true,
+					PackPolicy::Never => !real_diag.is_null() || lhs_rs != sizeof as isize,
+				};
+				let pack_a_fallback = ov.pack_a == PackPolicy::Never && pack_lhs;
+				let pack_rhs = match ov.pack_b {
+					PackPolicy::Auto => tall,
+					PackPolicy::Always => true,
+					PackPolicy::Never => false,
+				};
+				let pack_b_fallback = false;
 
 				let rowmajor = if n_threads > 1 {
 					false
@@ -3108,7 +3392,8 @@ unsafe fn gemm_impl(
 							DstKind::Lower => FLAGS_LOWER,
 							DstKind::Upper => FLAGS_UPPER,
 							DstKind::Full => 0,
-						} | if rowmajor { FLAGS_ROWMAJOR } else { 0 },
+						} | if rowmajor { FLAGS_ROWMAJOR } else { 0 }
+						| if ov.pack_a == PackPolicy::Always { FLAGS_PACK_A_FORCE } else { 0 },
 					depth: kc,
 					lhs_rs,
 					lhs_cs,
@@ -3124,7 +3409,27 @@ unsafe fn gemm_impl(
 					diag_stride: real_diag_stride,
 				};
 
-				if n_threads <= 1 && !rowmajor && m < l2 && n < l2 {
+				let small_colmajor = n_threads <= 1 && !rowmajor && m < l2 && n < l2 && ov.mc.is_none() && ov.nc.is_none();
+				let plan = if small_colmajor {
+					None
+				} else {
+					Some(plan_chunks(m, n, kc, sizeof, mr, nr, l2, l3, n_threads > 1))
+				};
+				if first_block {
+					let (mc, nc) = plan.as_ref().map(|(rc, cc, _, _)| (rc[3], cc[3])).unwrap_or((m, n));
+					record_first_block(
+						pack_lhs,
+						pack_rhs,
+						pack_a_fallback,
+						pack_b_fallback,
+						kc,
+						mc,
+						nc,
+						n_threads <= 1,
+					);
+					first_block = false;
+				}
+				if small_colmajor {
 					let microkernel = microkernel[nr - 1];
 					let pack = pack[0];
 					millikernel_colmajor(
@@ -3149,8 +3454,7 @@ unsafe fn gemm_impl(
 						&mut Position { row: 0, col: 0 },
 					);
 				} else {
-					let (row_chunk, col_chunk, packed_lhs_rs, packed_rhs_cs) =
-						plan_chunks(m, n, kc, sizeof, mr, nr, l2, l3, n_threads > 1);
+					let (row_chunk, col_chunk, packed_lhs_rs, packed_rhs_cs) = plan.unwrap();
 
 					let all_lhs_rs = row_chunk.map(|m| m as isize * lhs_rs);
 					let all_rhs_cs = col_chunk.map(|n| n as isize * rhs_cs);
@@ -3562,6 +3866,31 @@ fn plan_chunks(
 		col_chunk[i - 1] = Ord::max(col_chunk[i - 1].next_multiple_of(col_chunk[i]), col_chunk[i]);
 	}
 
+	if !parallel {
+		let ov = current_overrides();
+		if let Some(v) = ov.mc {
+			// The serial blocking knob mc is the innermost macro row block (level 3, just above
+			// mr). Keep the nesting invariant by rounding it to mr and lifting every outer
+			// level to a multiple of the next inner one.
+			let forced = v.max(mr).div_ceil(mr) * mr;
+			row_chunk[3] = forced;
+			for i in (1..4).rev() {
+				let inner = row_chunk[i];
+				row_chunk[i - 1] = row_chunk[i - 1].max(inner).div_ceil(inner) * inner;
+			}
+			debug_assert!((0..4).all(|i| row_chunk[i] % row_chunk[i + 1] == 0));
+		}
+		if let Some(v) = ov.nc {
+			let forced = v.max(nr).div_ceil(nr) * nr;
+			col_chunk[3] = forced;
+			for i in (1..4).rev() {
+				let inner = col_chunk[i];
+				col_chunk[i - 1] = col_chunk[i - 1].max(inner).div_ceil(inner) * inner;
+			}
+			debug_assert!((0..4).all(|i| col_chunk[i] % col_chunk[i + 1] == 0));
+		}
+	}
+
 	let mut packed_lhs_rs = row_chunk.map(|x| if x > l3_r / 2 { 0 } else { (x * kc * sizeof) as isize });
 	let mut packed_rhs_cs = col_chunk.map(|x| if x > l3_r / 2 { 0 } else { (x * kc * sizeof) as isize });
 	packed_lhs_rs[0] = 0;
@@ -3621,12 +3950,16 @@ fn pack_pages_for_orientation(dtype: DType, instr: InstrSet, m: usize, n: usize,
 	let l1 = cache[0].cache_bytes / sizeof;
 	let l2 = cache[1].cache_bytes / sizeof;
 	let l3 = cache[2].cache_bytes / sizeof;
+	let ov = current_overrides();
+	let kc_block = ov.kc.unwrap_or(DEPTH_BLOCK).max(1);
+	let pack_b_always = ov.pack_b == PackPolicy::Always;
+	let overridden_blocking = !parallel && (ov.mc.is_some() || ov.nc.is_some());
 
 	let mut lhs_bytes = 0usize;
 	let mut rhs_bytes = 0usize;
 
-	let kc_main = depth.min(DEPTH_BLOCK);
-	let kc_tail = if depth > DEPTH_BLOCK { depth % DEPTH_BLOCK } else { 0 };
+	let kc_main = depth.min(kc_block);
+	let kc_tail = if depth > kc_block { depth % kc_block } else { 0 };
 	for kc in [kc_main, kc_tail] {
 		if kc == 0 {
 			continue;
@@ -3635,13 +3968,16 @@ fn pack_pages_for_orientation(dtype: DType, instr: InstrSet, m: usize, n: usize,
 		let l2_r = l2 / 64 / f;
 		let l3_r = l3 / 64 / f;
 		let tall = m >= 3 * n / 2 && m >= l3_r;
-		let small_colmajor = !parallel && !tall && m < l2_r && n < l2_r;
+		let small_colmajor = !parallel && !tall && m < l2_r && n < l2_r && !overridden_blocking;
 		if small_colmajor {
 			lhs_bytes = lhs_bytes.max(m.next_multiple_of(simd_len) * kc * sizeof);
+			if pack_b_always {
+				rhs_bytes = rhs_bytes.max(n.next_multiple_of(nr) * kc * sizeof);
+			}
 		} else {
 			let (row_chunk, col_chunk, packed_lhs_rs, packed_rhs_cs) = plan_chunks(m, n, kc, sizeof, mr, nr, l2_r, l3_r, parallel);
 			lhs_bytes = lhs_bytes.max(packed_extent_bytes(m, &row_chunk, &packed_lhs_rs, simd_len, kc, sizeof));
-			if tall {
+			if tall || pack_b_always {
 				rhs_bytes = rhs_bytes.max(packed_extent_bytes(n, &col_chunk, &packed_rhs_cs, nr, kc, sizeof));
 			}
 		}
@@ -3735,7 +4071,8 @@ fn stack_pages(stack: &mut [core::mem::MaybeUninit<u8>], count: usize) -> Option
 ///
 /// Small shapes stay small (each packed operand is bounded by the rows or columns it can
 /// hold; `64 x 64 x 64` asks for tens of KiB, well under L2), while large shapes are bounded by
-/// the L3-derived blocking of [`gemm`]. Returns `0` when `nrows == 0 || ncols == 0 || depth == 0`.
+/// the L3-derived blocking of [`gemm`]. The query covers the current run-time overrides of
+/// [`GemmOverrides`]. Returns `0` when `nrows == 0 || ncols == 0 || depth == 0`.
 pub fn gemm_stack_bytes(dtype: DType, instr: InstrSet, nrows: usize, ncols: usize, depth: usize) -> usize {
 	gemm_stack_bound(dtype, instr, nrows, ncols, depth)
 }
@@ -3768,7 +4105,10 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 	// rows at its chunk. `row_chunk[1..]` does not depend on `m`. The small column-major path packs `m < l2_r`
 	// rows rounded up to `simd_len`. The packed rhs is the same with columns, and exists only
 	// for a tall product (`m >= l3_r` and `3 n <= 2 m`).
-	let kc_max = k.min(DEPTH_BLOCK);
+	let ov = current_overrides();
+	let kc_block = ov.kc.unwrap_or(DEPTH_BLOCK).max(1);
+	let pack_b_always = ov.pack_b == PackPolicy::Always;
+	let kc_max = k.min(kc_block);
 	// Avx512 f64 switches geometry at 48 rows; both are covered.
 	let geometries = [kernel_geometry(instr, dtype, 0), kernel_geometry(instr, dtype, usize::MAX)];
 	for f in 1..=kc_max.div_ceil(64) {
@@ -3790,11 +4130,25 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 				}
 				cap
 			};
-			let rows = a.min(cap(&row_chunk).max(l2_r)).next_multiple_of(mr);
+			let rows = if ov.mc.is_some() {
+				a.next_multiple_of(row_chunk[3]).next_multiple_of(mr)
+			} else if row_chunk[1] <= l3_r / 2 {
+				a.next_multiple_of(row_chunk[1]).next_multiple_of(mr)
+			} else {
+				a.min(cap(&row_chunk).max(l2_r)).next_multiple_of(mr)
+			};
 			lhs_bytes = lhs_bytes.max(rows.saturating_mul(kc).saturating_mul(sizeof));
-			if a >= l3_r {
+			if a >= l3_r || pack_b_always {
 				// `m >= 3 n / 2` (integer division) admits `n <= (2 m + 1) / 3`.
-				let cols = b.min((2 * a + 1) / 3).min(cap(&col_chunk)).next_multiple_of(nr);
+				let tall_cols = b.min((2 * a + 1) / 3);
+				let limit = if pack_b_always { b } else { tall_cols };
+				let cols = if ov.nc.is_some() {
+					limit.next_multiple_of(col_chunk[3]).next_multiple_of(nr)
+				} else if col_chunk[1] <= l3_r / 2 {
+					limit.next_multiple_of(col_chunk[1]).next_multiple_of(nr)
+				} else {
+					limit.min(cap(&col_chunk)).next_multiple_of(nr)
+				};
 				rhs_bytes = rhs_bytes.max(cols.saturating_mul(kc).saturating_mul(sizeof));
 			}
 		}
@@ -3819,7 +4173,7 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 				// `kc_a = min(KA, depth)`, `mc_a kc_a <= l2 / 2`; the row-pitch partials exist
 				// only when the depth block exceeds `kc_a`, i.e. for `depth > KA`.
 				let ka = (l1 / l1_div * 2 / 3 / 16 * 16).max(16);
-				let split = k.min(DEPTH_BLOCK) > ka.min(k);
+				let split = k.min(kc_block) > ka.min(k);
 				let a_elems = (l2 / 2).saturating_add(if split {
 					a.next_multiple_of(mr_a).saturating_mul(b.next_multiple_of(6))
 				} else {
@@ -3832,7 +4186,7 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 				if dtype == DType::F64 {
 					// packed_avx2::stream_rhs::multiply: `2 block_rows d_s <= 2 max(room, 8 d_s)`
 					// with `d_s = min(depth, DEPTH_BLOCK)`.
-					let d_s = k.min(DEPTH_BLOCK);
+					let d_s = k.min(kc_block);
 					let ways = cache[1].associativity;
 					let ways_room = if ways >= 4 { l2 / ways } else { 0 };
 					let room = (l2 / 2).saturating_sub(ways_room);
@@ -3892,7 +4246,10 @@ fn pack_pages_par_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize,
 
 	let mut lhs_bytes = 0usize;
 	let mut rhs_bytes = 0usize;
-	let kc_max = k.min(DEPTH_BLOCK);
+	let ov = current_overrides();
+	let kc_block = ov.kc.unwrap_or(DEPTH_BLOCK).max(1);
+	let pack_b_always = ov.pack_b == PackPolicy::Always;
+	let kc_max = k.min(kc_block);
 	let geometries = [kernel_geometry(instr, dtype, 0), kernel_geometry(instr, dtype, usize::MAX)];
 	for f in 1..=kc_max.div_ceil(64) {
 		let kc = kc_max.min(64 * f);
@@ -3909,9 +4266,12 @@ fn pack_pages_par_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize,
 			};
 			let rows = extent(a, row_chunk[3], mr);
 			lhs_bytes = lhs_bytes.max(rows.saturating_mul(kc).saturating_mul(sizeof));
-			// The packed rhs exists only for a tall product: `m >= l3_r` and `3 n / 2 <= m`.
-			if a >= l3_r {
-				let cols = extent(b.min((2 * a + 1) / 3), col_chunk[3], nr);
+			// The packed rhs exists for a tall product (`m >= l3_r` and `3 n / 2 <= m`), or when
+			// the run-time override asks for packing B on every shape.
+			if a >= l3_r || pack_b_always {
+				let tall_cols = b.min((2 * a + 1) / 3);
+				let cols = if pack_b_always { b } else { tall_cols };
+				let cols = extent(cols, col_chunk[3], nr);
 				rhs_bytes = rhs_bytes.max(cols.saturating_mul(kc).saturating_mul(sizeof));
 			}
 		}

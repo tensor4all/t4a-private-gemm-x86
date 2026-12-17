@@ -8,6 +8,8 @@
 
 ## [Unreleased]
 
+- #41: Run-time overrides for packing A/B (`PackPolicy::{Auto,Always,Never}`) and blocking (`kc`/`mc`/`nc`/`mf`/`nf`) via `GemmOverrides`, `set_overrides` / `overrides` or the once-read environment variables `PRIVATE_GEMM_X86_{PACK_A,PACK_B,KC,MC,NC,MF,NF}`. `last_used()` reports the values actually used (including when `Never` falls back to packing for non-unit-stride A). No override set is bit-for-bit the previous behaviour; `tests/runtime_overrides.rs` pins fixed-input default checksums recorded before the change.
+
 - #37: Added `gemm_team` / `gemm_team_scratch` with `DomainSlot` and `TeamScratch` (the same shape as `t4a-gemm`'s team entry). Domains arrive as a per-participant map, so members of one domain need not have adjacent indices. Each domain's job counter and pack flags now live in that domain's own storage next to its packed slabs. The entry makes no allocation for up to 64 domains, and `per_member` is always 0.
 - #12: With `gemm_team`, every byte of a domain's storage is first written by a member of that domain, never by the calling thread (for up to 256 domains), so a domain cut inside one NUMA node keeps its packed slabs, flags and counter on that node, whatever order the fork starts its members in.
 - #12 (default `gemm_with` / `gemm_with_scratch` on a `Fork`): on Linux hosts with more than one NUMA node, the calling thread's `MEM` packing buffer is a 2 MiB-aligned allocation first-touched in 2 MiB stripes across the fork's distinct NUMA nodes (node ids sorted ascending; stripe `s` belongs to `nodes[s % nodes.len()]`), independent of member start order. Off Linux and on a single-node host the path is unchanged. `PRIVATE_GEMM_X86_NUMA=0` disables it for A/B runs.
