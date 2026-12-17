@@ -158,10 +158,18 @@ fn parse_positive_usize(s: &str) -> Option<usize> {
 	s.trim().parse::<usize>().ok().filter(|&v| v > 0)
 }
 
+fn read_override_env<T>(name: &str, parse: fn(&str) -> Option<T>) -> Option<T> {
+	match std::env::var(name) {
+		Ok(value) => Some(parse(&value).unwrap_or_else(|| panic!("invalid {name}: {value:?}"))),
+		Err(std::env::VarError::NotPresent) => None,
+		Err(std::env::VarError::NotUnicode(_)) => panic!("invalid {name}: not Unicode"),
+	}
+}
+
 fn ensure_override_env() {
 	OV_ENV.get_or_init(|| {
-		let pack = |name: &str| std::env::var(name).ok().as_deref().and_then(parse_pack_policy);
-		let num = |name: &str| std::env::var(name).ok().as_deref().and_then(parse_positive_usize);
+		let pack = |name| read_override_env(name, parse_pack_policy);
+		let num = |name| read_override_env(name, parse_positive_usize);
 		if let Some(v) = pack("PRIVATE_GEMM_X86_PACK_A") {
 			OV_PACK_A.store(pack_policy_to_u8(v), Ordering::Relaxed);
 		}
