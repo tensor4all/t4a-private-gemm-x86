@@ -253,6 +253,10 @@ pub struct Position {
 
 mod cache;
 mod packed_avx2;
+/// Benchmark-only probe for RHS (`pack_b`) packing (`--features bench-probe`).
+/// Exists for external timing only and is not a performance contract or part of the public API.
+#[cfg(feature = "bench-probe")]
+pub mod bench_probe;
 /// Benchmark-only access to private kernels (`--features bench-internals`). Not part of the API.
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]

@@ -33,6 +33,9 @@ rayon = [
 # Exposes private kernels to `benches/microkernel.rs`. Off by default; never enable in a product.
 bench-internals = []
 
+# Exposes a narrow benchmark-only probe for RHS (`pack_b`) packing. Off by default; not part of the API.
+bench-probe = []
+
 [[bench]]
 name = "microkernel"
 harness = false
