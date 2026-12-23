@@ -52,7 +52,7 @@ pub unsafe fn pack_b(
 	}
 	assert!(!src.is_null(), "bench_probe::pack_b: src must be non-null");
 	assert!(!dst.is_null(), "bench_probe::pack_b: dst must be non-null");
-	assert!(src != dst as *const (), "bench_probe::pack_b: src and dst must not alias");
+	assert!(!core::ptr::eq(src, dst), "bench_probe::pack_b: src and dst must not alias");
 
 	let rs_bytes = rhs_rs.checked_mul(sizeof as isize).expect("bench_probe::pack_b: rhs_rs overflow");
 	let cs_bytes = rhs_cs.checked_mul(sizeof as isize).expect("bench_probe::pack_b: rhs_cs overflow");
