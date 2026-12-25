@@ -1,7 +1,7 @@
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals, dead_code, unused_labels, unused_macros)]
 
 const INFO_FLAGS: isize = 0;
-const INFO_DEPTH: isize = 1 * WORD;
+const INFO_DEPTH: isize = WORD;
 const INFO_LHS_RS: isize = 2 * WORD;
 const INFO_LHS_CS: isize = 3 * WORD;
 const INFO_RHS_RS: isize = 4 * WORD;
@@ -922,8 +922,8 @@ impl Ctx {
 
 const VERSION_MAJOR: usize = 0;
 
-const PRETTY: LazyLock<bool> = LazyLock::new(|| false);
-const PREFIX: LazyLock<String> = LazyLock::new(|| {
+static PRETTY: LazyLock<bool> = LazyLock::new(|| false);
+static PREFIX: LazyLock<String> = LazyLock::new(|| {
 	if *PRETTY {
 		format!("[gemm.x86 v{VERSION_MAJOR}]")
 	} else {
@@ -1393,17 +1393,17 @@ impl Target {
 					let t = |i: usize| format!("xmm{t - i}");
 
 					for i in 0..2 {
-						let t0 = t(2 * i + 0);
+						let t0 = t(2 * i);
 						let t1 = t(2 * i + 1);
-						let r0 = r(2 * i + 0);
+						let r0 = r(2 * i);
 						let r1 = r(2 * i + 1);
 						asm!("{unpacklo32} {t0}, {r0}, {r1}");
 						asm!("{unpackhi32} {t1}, {r0}, {r1}");
 					}
 					for i in 0..2 {
-						let r0 = r(2 * i + 0);
+						let r0 = r(2 * i);
 						let r1 = r(2 * i + 1);
-						let t0 = t(i + 0);
+						let t0 = t(i);
 						let t1 = t(i + 2);
 						asm!("{unpacklo64} {r0}, {t0}, {t1}");
 						asm!("{unpackhi64} {r1}, {t0}, {t1}");
@@ -1416,18 +1416,18 @@ impl Target {
 					let t = |i: usize| format!("ymm{t - i}");
 
 					for i in 0..4 {
-						let t0 = t(2 * i + 0);
+						let t0 = t(2 * i);
 						let t1 = t(2 * i + 1);
-						let r0 = r(2 * i + 0);
+						let r0 = r(2 * i);
 						let r1 = r(2 * i + 1);
 						asm!("{unpacklo32} {t0}, {r0}, {r1}");
 						asm!("{unpackhi32} {t1}, {r0}, {r1}");
 					}
 					for j in 0..2 {
 						for i in 0..2 {
-							let r0 = r(4 * j + 2 * i + 0);
+							let r0 = r(4 * j + 2 * i);
 							let r1 = r(4 * j + 2 * i + 1);
-							let t0 = t(4 * j + i + 0);
+							let t0 = t(4 * j + i);
 							let t1 = t(4 * j + i + 2);
 							asm!("{unpacklo64} {r0}, {t0}, {t1}");
 							asm!("{unpackhi64} {r1}, {t0}, {t1}");
@@ -1451,18 +1451,18 @@ impl Target {
 					let t = |i: usize| format!("zmm{t - i}");
 
 					for i in 0..8 {
-						let t0 = t(2 * i + 0);
+						let t0 = t(2 * i);
 						let t1 = t(2 * i + 1);
-						let r0 = r(2 * i + 0);
+						let r0 = r(2 * i);
 						let r1 = r(2 * i + 1);
 						asm!("{unpacklo32} {t0}, {r0}, {r1}");
 						asm!("{unpackhi32} {t1}, {r0}, {r1}");
 					}
 					for j in 0..4 {
 						for i in 0..2 {
-							let r0 = r(4 * j + 2 * i + 0);
+							let r0 = r(4 * j + 2 * i);
 							let r1 = r(4 * j + 2 * i + 1);
-							let t0 = t(4 * j + i + 0);
+							let t0 = t(4 * j + i);
 							let t1 = t(4 * j + i + 2);
 							asm!("{unpacklo64} {r0}, {t0}, {t1}");
 							asm!("{unpackhi64} {r1}, {t0}, {t1}");
@@ -1472,9 +1472,9 @@ impl Target {
 					let idx = [0b10001000, 0b11011101];
 					for j in 0..2 {
 						for i in 0..4 {
-							let r0 = r(8 * j + i + 0);
+							let r0 = r(8 * j + i);
 							let r1 = r(8 * j + i + 4);
-							let t0 = t(8 * j + 2 * i + 0);
+							let t0 = t(8 * j + 2 * i);
 							let t1 = t(8 * j + 2 * i + 1);
 
 							asm!("{shuffle64x2} {t0}, {r0}, {r1}, {idx[0]}");
@@ -1484,9 +1484,9 @@ impl Target {
 
 					for j in 0..2 {
 						for i in 0..4 {
-							let t0 = t(j + 2 * i + 0);
+							let t0 = t(j + 2 * i);
 							let t1 = t(j + 2 * i + 8);
-							let r0 = r(4 * j + i + 0);
+							let r0 = r(4 * j + i);
 							let r1 = r(4 * j + i + 8);
 
 							asm!("{shuffle64x2} {r0}, {t0}, {t1}, {idx[0]}");
@@ -1518,9 +1518,9 @@ impl Target {
 					let t = |i: usize| format!("ymm{t - i}");
 
 					for i in 0..2 {
-						let t0 = t(2 * i + 0);
+						let t0 = t(2 * i);
 						let t1 = t(2 * i + 1);
-						let r0 = r(2 * i + 0);
+						let r0 = r(2 * i);
 						let r1 = r(2 * i + 1);
 						asm!("{unpacklo64} {t0}, {r0}, {r1}");
 						asm!("{unpackhi64} {t1}, {r0}, {r1}");
@@ -1528,9 +1528,9 @@ impl Target {
 
 					let idx = [0b00100000, 0b00110001];
 					for i in 0..2 {
-						let t0 = t(i + 0);
+						let t0 = t(i);
 						let t1 = t(i + 2);
-						let r0 = r(i + 0);
+						let r0 = r(i);
 						let r1 = r(i + 2);
 						asm!("{permute2x128} {r0}, {t0}, {t1}, {idx[0]}");
 						asm!("{permute2x128} {r1}, {t0}, {t1}, {idx[1]}");
@@ -1542,9 +1542,9 @@ impl Target {
 					let t = |i: usize| format!("zmm{t - i}");
 
 					for i in 0..4 {
-						let t0 = t(2 * i + 0);
+						let t0 = t(2 * i);
 						let t1 = t(2 * i + 1);
-						let r0 = r(2 * i + 0);
+						let r0 = r(2 * i);
 						let r1 = r(2 * i + 1);
 						asm!("{unpacklo64} {t0}, {r0}, {r1}");
 						asm!("{unpackhi64} {t1}, {r0}, {r1}");
@@ -1553,9 +1553,9 @@ impl Target {
 					let idx = [0b10001000, 0b11011101];
 					for j in 0..2 {
 						for i in 0..2 {
-							let t0 = t(4 * j + i + 0);
+							let t0 = t(4 * j + i);
 							let t1 = t(4 * j + i + 2);
-							let r0 = r(4 * j + 2 * i + 0);
+							let r0 = r(4 * j + 2 * i);
 							let r1 = r(4 * j + 2 * i + 1);
 							asm!("{shuffle64x2} {r0}, {t0}, {t1}, {idx[0]}");
 							asm!("{shuffle64x2} {r1}, {t0}, {t1}, {idx[1]}");
@@ -1564,9 +1564,9 @@ impl Target {
 
 					for j in 0..2 {
 						for i in 0..2 {
-							let t0 = t(2 * j + i + 0);
+							let t0 = t(2 * j + i);
 							let t1 = t(2 * j + i + 4);
-							let r0 = r(j + 2 * i + 0);
+							let r0 = r(j + 2 * i);
 							let r1 = r(j + 2 * i + 4);
 							asm!("{shuffle64x2} {t0}, {r0}, {r1}, {idx[0]}");
 							asm!("{shuffle64x2} {t1}, {r0}, {r1}, {idx[1]}");
@@ -1601,9 +1601,9 @@ impl Target {
 					let idx = [0b10001000, 0b11011101];
 
 					for i in 0..2 {
-						let r0 = r(2 * i + 0);
+						let r0 = r(2 * i);
 						let r1 = r(2 * i + 1);
-						let t0 = t(2 * i + 0);
+						let t0 = t(2 * i);
 						let t1 = t(2 * i + 1);
 
 						asm!("{shuffle64x2} {t0}, {r0}, {r1}, {idx[0]}");
@@ -1611,9 +1611,9 @@ impl Target {
 					}
 
 					for i in 0..2 {
-						let r0 = r(i + 0);
+						let r0 = r(i);
 						let r1 = r(i + 2);
-						let t0 = t(i + 0);
+						let t0 = t(i);
 						let t1 = t(i + 2);
 
 						asm!("{shuffle64x2} {r0}, {t0}, {t1}, {idx[0]}");
@@ -2460,10 +2460,8 @@ impl Target {
 
 										if !bcst {
 											vbroadcast!(zmm(m * n * unroll + m), [rhs_addr]);
-											if self.is_real() && n > 4 {
-												if j + 1 == 4 {
-													lea!(rhs, [rhs + rhs_cs * 4]);
-												}
+											if self.is_real() && n > 4 && j + 1 == 4 {
+												lea!(rhs, [rhs + rhs_cs * 4]);
 											}
 
 											if self.is_real() && j + 1 == n {
@@ -2489,10 +2487,8 @@ impl Target {
 													vfma231!(zmm(m * n * iter + m * j + i), zmm(m * n * unroll + i), [rhs_addr],);
 												}
 
-												if self.is_real() && n > 4 {
-													if j + 1 == 4 {
-														lea!(rhs, [rhs + rhs_cs * 4]);
-													}
+												if self.is_real() && n > 4 && j + 1 == 4 {
+													lea!(rhs, [rhs + rhs_cs * 4]);
 												}
 
 												if self.is_real() && j + 1 == n {
@@ -2528,10 +2524,8 @@ impl Target {
 
 											if !bcst {
 												vbroadcast!(zmm(m * n * unroll + m), [rhs_addr]);
-												if n > 4 {
-													if (j + 1) % 4 == 0 {
-														lea!(rhs, [rhs + rhs_cs * 4]);
-													}
+												if n > 4 && (j + 1) % 4 == 0 {
+													lea!(rhs, [rhs + rhs_cs * 4]);
 												}
 
 												if j + 1 == n {
@@ -2560,10 +2554,8 @@ impl Target {
 														vfma231!(zmm(m * n * iter + m * j + i), zmm(m * n * unroll + i), [rhs_addr],);
 													}
 
-													if n > 4 {
-														if j + 1 == 4 {
-															lea!(rhs, [rhs + rhs_cs * 4]);
-														}
+													if n > 4 && j + 1 == 4 {
+														lea!(rhs, [rhs + rhs_cs * 4]);
 													}
 
 													if j + 1 == n {
@@ -3098,7 +3090,7 @@ impl Target {
 								let src = m * j + i;
 								let ptr = ptr + simd.sizeof() * i;
 
-								if (!mask || i + 1 < m) && (triangle != 0 || i >= idk) && (triangle != 1 || i + 1 <= m - idk) {
+								if (!mask || i + 1 < m) && (triangle != 0 || i >= idk) && (triangle != 1 || i < m - idk) {
 									if add {
 										vadd!(zmm(src), zmm(src), [ptr]);
 									}

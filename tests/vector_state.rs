@@ -124,7 +124,7 @@ fn run(entry: Entry, shape: (usize, usize, usize), dtype: DType, sizeof: usize, 
 	let a = vec![0x3Fu8; m * k * sizeof];
 	let b = vec![0x3Fu8; k * n * sizeof];
 	let mut dst = vec![0u8; m * n * sizeof];
-	let mut alpha = vec![0u8; 16];
+	let mut alpha = [0u8; 16];
 	match dtype {
 		DType::F32 | DType::C32 => alpha[..4].copy_from_slice(&1.0f32.to_ne_bytes()),
 		DType::F64 | DType::C64 => alpha[..8].copy_from_slice(&1.0f64.to_ne_bytes()),

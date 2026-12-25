@@ -13,6 +13,8 @@ const PACK_SLAB: usize = 2;
 /// Same view and scratch requirements as the parent packed driver. Check all
 /// capacities before the first write so a caller can fall back on refusal.
 #[target_feature(enable = "avx2,fma")]
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn multiply(
 	m: usize,
 	n: usize,
@@ -34,7 +36,7 @@ pub(super) unsafe fn multiply(
 ) -> bool {
 	// Handle one arithmetic group and its optional terminal rank-one update.
 	// The general driver owns accumulation across multiple complete groups.
-	if m < MR || k < UNROLL || k > DEPTH_BLOCK + 1 || alpha != 1.0 || beta != Accum::Replace {
+	if m < MR || !(UNROLL..=DEPTH_BLOCK + 1).contains(&k) || alpha != 1.0 || beta != Accum::Replace {
 		return false;
 	}
 	let depth = k.min(DEPTH_BLOCK);
@@ -200,6 +202,8 @@ pub(super) unsafe fn multiply(
 }
 
 #[target_feature(enable = "avx2,fma")]
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 unsafe fn joint_rows<const R: usize, const W: usize>(
 	depth: usize,
 	packed: *const f64,
@@ -345,6 +349,8 @@ fn accumulate_while_packing<const COLS: usize>(sums: &mut [[f64; MR]; COLS], lef
 /// one source row fragment per unrolled group, completing a panel in eight column tiles.
 #[inline(never)]
 #[target_feature(enable = "avx2,fma")]
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 unsafe fn panels<const MODE: usize>(
 	k: usize,
 	packed: *const f64,
@@ -548,7 +554,7 @@ mod tests {
 						dot = a[i + p * lda].mul_add(b[p + j * ldb], dot);
 					}
 					if k > DEPTH_BLOCK {
-						dot = a[i + DEPTH_BLOCK * lda].mul_add(b[DEPTH_BLOCK + j * ldb], 0.) + dot;
+						dot += a[i + DEPTH_BLOCK * lda].mul_add(b[DEPTH_BLOCK + j * ldb], 0.);
 					}
 					assert_eq!(c[1 + i + j * ldc].to_bits(), dot.to_bits(), "{m}x{k}x{n} at {i},{j}");
 				}

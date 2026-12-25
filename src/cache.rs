@@ -238,19 +238,16 @@ fn cache_info() -> Option<[CacheInfo; 3]> {
 							let mut info = CACHE_INFO_DEFAULT;
 							for line in lscpu.lines().skip(1) {
 								let mut iter = line.split_whitespace();
-								if let [Some(cache_type), Some(level), Some(ways), Some(coherency_size), Some(one_size)] =
+								if let [Some("Data" | "Unified"), Some(level), Some(ways), Some(coherency_size), Some(one_size)] =
 									[iter.next(), iter.next(), iter.next(), iter.next(), iter.next()]
 								{
-									if let "Data" | "Unified" = cache_type {
-										let level = level.parse::<usize>().unwrap();
-										let ways = ways.parse::<usize>().unwrap();
-										let coherency_size = coherency_size.parse::<usize>().unwrap();
-										let one_size = one_size.parse::<usize>().unwrap();
-
-										info[level - 1].associativity = ways;
-										info[level - 1].cache_line_bytes = coherency_size;
-										info[level - 1].cache_bytes = one_size;
-									}
+									let level = level.parse::<usize>().unwrap();
+									let ways = ways.parse::<usize>().unwrap();
+									let coherency_size = coherency_size.parse::<usize>().unwrap();
+									let one_size = one_size.parse::<usize>().unwrap();
+									info[level - 1].associativity = ways;
+									info[level - 1].cache_line_bytes = coherency_size;
+									info[level - 1].cache_bytes = one_size;
 								}
 							}
 							return Some(info);
@@ -346,7 +343,7 @@ fn cache_info() -> Option<[CacheInfo; 3]> {
 					if let Some(l1) = cpuid.get_l1_cache_and_tlb_info() {
 						if let Some(l23) = cpuid.get_l2_l3_cache_and_tlb_info() {
 							let compute_info = |associativity: raw_cpuid::Associativity, cache_kb: usize, cache_line_bytes: u8| -> CacheInfo {
-								let cache_bytes = cache_kb as usize * 1024;
+								let cache_bytes = cache_kb * 1024;
 								let cache_line_bytes = cache_line_bytes as usize;
 
 								use raw_cpuid::Associativity::*;

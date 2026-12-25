@@ -132,7 +132,8 @@ fn monotone_queries_cover_smaller_grid_shape_and_never_decrease() {
 #[test]
 fn bound_covers_the_non_monotone_pairs_of_issue_47() {
 	// (smaller, larger) shapes from #47, where the old exact query of the larger was the smaller one.
-	let pairs: [((usize, usize, usize), (usize, usize, usize)); 4] = [
+	type Shape = (usize, usize, usize);
+	let pairs: [(Shape, Shape); 4] = [
 		((64, 64, 513), (64, 64, 514)),
 		((100, 100, 257), (100, 100, 1023)),
 		((4080, 4080, 512), (4088, 4088, 512)),
@@ -179,7 +180,8 @@ fn small_shapes_stay_small_and_zero_shapes_ask_nothing() {
 /// stays below one L2.
 #[test]
 fn issue_shapes_are_monotone() {
-	let pairs: [((usize, usize, usize), (usize, usize, usize)); 4] = [
+	type Shape = (usize, usize, usize);
+	let pairs: [(Shape, Shape); 4] = [
 		((64, 64, 513), (64, 64, 514)),
 		((100, 100, 257), (100, 100, 1023)),
 		((4080, 4080, 512), (4088, 4088, 512)),
