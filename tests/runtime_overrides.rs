@@ -228,8 +228,8 @@ fn default_is_unchanged_and_overrides_are_observable_and_accurate() {
 	let (want, _) = reference_f64(m, n, k);
 	let auto = run_f64(InstrSet::Avx256, m, n, k, 1);
 	check_close(&auto, &want, k, "auto");
-	assert_eq!(last_used().pack_a, true, "auto packs A at 64x64x64");
-	assert_eq!(last_used().pack_b, false, "auto leaves B unpacked at 64x64x64");
+	assert!(last_used().pack_a, "auto packs A at 64x64x64");
+	assert!(!last_used().pack_b, "auto leaves B unpacked at 64x64x64");
 	for pa in [PackPolicy::Auto, PackPolicy::Always, PackPolicy::Never] {
 		for pb in [PackPolicy::Auto, PackPolicy::Always, PackPolicy::Never] {
 			let o = GemmOverrides {

@@ -268,16 +268,20 @@ pub mod bench_internals {
 		std::arch::is_x86_feature_detected!("avx512f")
 	}
 
-	/// One AVX-512 f64 tile as `gemm_impl` calls it (single `millikernel_colmajor` call, no packing):
-	/// `wide = false` is the 48 x 4 kernel, `true` the 24 x 8 kernel `gemm_impl` uses when `nrows <= 48`.
-	/// `lhs` is column-major with leading dimension `mr`, `rhs` column-major with leading dimension
-	/// `depth`, `dst` column-major with leading dimension `mr`. `m <= mr` and `n <= nr` give the fringe.
-	/// `accumulate` adds into `dst` instead of replacing it.
+	/// One AVX-512 f64 tile as `gemm_impl` calls it (single `millikernel_colmajor` call, no
+	/// packing): `wide = false` is the 48 x 4 kernel, `true` the 24 x 8 kernel `gemm_impl` uses
+	/// when `nrows <= 48`. `lhs` is column-major with leading dimension `mr`, `rhs` column-major
+	/// with leading dimension `depth`, `dst` column-major with leading dimension `mr`. `m <= mr`
+	/// and `n <= nr` give the fringe. `accumulate` adds into `dst` instead of replacing it.
 	///
 	/// # Safety
 	/// AVX-512F must be available; the buffers must hold `mr*depth`, `depth*nr` and `mr*nr` f64.
 	pub unsafe fn avx512_tile(wide: bool, m: usize, n: usize, depth: usize, lhs: *const f64, rhs: *const f64, dst: *mut f64, accumulate: bool) {
-		let (mk, mr, nr) = if wide { (crate::F64_SIMD512x8[7], 24usize, 8usize) } else { (crate::F64_SIMD512x4[3], 48, 4) };
+		let (mk, mr, nr) = if wide {
+			(crate::F64_SIMD512x8[7], 24usize, 8usize)
+		} else {
+			(crate::F64_SIMD512x4[3], 48, 4)
+		};
 		let sizeof = 8isize;
 		let alpha = 1.0f64;
 		let mut pos = crate::Position { row: 0, col: 0 };
@@ -496,7 +500,7 @@ fn place_packing_for_fork(storage: &mut AlignedMem, pages: usize, fork: Option<&
 
 #[cfg(all(target_os = "linux", feature = "rayon"))]
 fn linux_numa_place(storage: &mut AlignedMem, pages: usize, fork: &dyn Fork) {
-	use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8};
+	use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64};
 
 	// One extra fork run records which distinct NUMA nodes the participants are on. Each
 	// participant only sets its own node bit, so the resulting set is independent of arrival
@@ -575,8 +579,8 @@ fn linux_numa_place(storage: &mut AlignedMem, pages: usize, fork: &dyn Fork) {
 
 	// Migrate and bind the same tracked extent, including an unused tail on smaller products.
 	let moved_ok = !(mask_changed || fresh_start < bytes) || move_pages_by_stripe(ptr, placed_bytes, nodes);
-	// SAFETY: `ptr`/`placed_bytes` are a live page-aligned allocation range; `mask` has 1024 node bits
-	// and `mbind_maxnode(max_node)` accounts for the syscall's maxnode convention.
+	// SAFETY: `ptr`/`placed_bytes` are a live page-aligned allocation range; `mask` has 1024 node
+	// bits and `mbind_maxnode(max_node)` accounts for the syscall's maxnode convention.
 	let bound_ok = unsafe {
 		libc::syscall(
 			libc::SYS_mbind,
@@ -701,7 +705,7 @@ unsafe fn pack_rhs_imp<T: Copy>(dst: *mut T, src: *const (), depth: usize, strid
 
 #[inline(never)]
 unsafe fn pack_rhs(dst: *mut (), src: *const (), depth: usize, nr: usize, rs: isize, cs: isize, sizeof: usize) {
-	if !src.is_null() && src != dst as *const () {
+	if !src.is_null() && !std::ptr::eq(src, dst) {
 		unsafe {
 			match sizeof {
 				4 => pack_rhs_imp(dst as *mut f32, src, depth, nr, nr, rs, cs),
@@ -713,7 +717,14 @@ unsafe fn pack_rhs(dst: *mut (), src: *const (), depth: usize, nr: usize, rs: is
 	}
 }
 
+/// # Safety
+///
+/// The selected assembly routine must support the active CPU and match the supplied tile metadata.
+/// All pointers it accesses must be valid and aligned for that tile; writable regions must be
+/// exclusively accessible.
 #[inline(always)]
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn call_microkernel(
 	microkernel: unsafe extern "C" fn(),
 	lhs: *const (),
@@ -781,6 +792,13 @@ pub unsafe fn call_microkernel(
 	(nrows, ncols)
 }
 
+/// # Safety
+///
+/// The microkernel and pack routines must be compatible with the CPU and tile layout. The operand,
+/// packing, and output pointers must satisfy their alignment, bounds, and aliasing requirements for
+/// all visited tiles.
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn millikernel_rowmajor(
 	microkernel: unsafe extern "C" fn(),
 	pack: unsafe extern "C" fn(),
@@ -907,6 +925,13 @@ pub unsafe fn millikernel_rowmajor(
 	}
 }
 
+/// # Safety
+///
+/// The microkernel and pack routines must be compatible with the CPU and tile layout. The operand,
+/// packing, and output pointers must satisfy their alignment, bounds, and aliasing requirements for
+/// all visited tiles.
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn millikernel_colmajor(
 	microkernel: unsafe extern "C" fn(),
 	pack: unsafe extern "C" fn(),
@@ -1060,6 +1085,13 @@ fn claim_pack(flag: &AtomicU8, packable: bool) -> u8 {
 	val
 }
 
+/// # Safety
+///
+/// The kernel and pack routines and buffers must meet the tile layout and CPU requirements.
+/// Concurrent participants must use consistent job tables and metadata, distinct participant IDs,
+/// and nonoverlapping writes except where coordinated by the job tables.
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn millikernel_par(
 	thd_id: usize,
 	n_threads: usize,
@@ -1331,7 +1363,17 @@ unsafe fn pack_lhs(pack: unsafe extern "C" fn(), milli: &MillikernelInfo, row_ch
 	}
 }
 
+/// # Safety
+///
+/// Implementations must honor the tile, pointer, and stride metadata and access only the
+/// operand, packing, and output regions described by the call.
 pub unsafe trait Millikernel {
+	/// # Safety
+	///
+	/// The routines must support the CPU and match the tile metadata. Pointers must satisfy
+	/// the routines’ alignment, bounds, initialization, and aliasing requirements.
+	// Keep the kernel operands, dimensions, strides, and workspace explicit.
+	#[allow(clippy::too_many_arguments)]
 	unsafe fn call(
 		&mut self,
 
@@ -1627,6 +1669,8 @@ struct MilliParTiling {
 }
 
 #[cfg(feature = "rayon")]
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 fn milli_par_tiling(
 	nrows: usize,
 	ncols: usize,
@@ -1773,8 +1817,8 @@ unsafe impl Millikernel for MilliPar<'_> {
 						let rhs = { rhs }.0.wrapping_byte_offset(milli.rhs_cs * i as isize);
 						let dom_prhs = dom_packed_rhs.wrapping_byte_offset(milli.packed_rhs_cs * i as isize);
 
-						// SAFETY: Participants within a domain write disjoint depth ranges `[start, end)`
-						// of `dom_prhs`, and distinct domains own disjoint packing slabs.
+						// SAFETY: Participants within a domain write disjoint depth ranges `[start,
+						// end)` of `dom_prhs`, and distinct domains own disjoint packing slabs.
 						unsafe {
 							pack_rhs(
 								dom_prhs.wrapping_byte_offset((start * col_chunk * sizeof) as isize),
@@ -1879,8 +1923,9 @@ unsafe impl Millikernel for MilliPar<'_> {
 				let milli = { milli }.0;
 
 				// SAFETY: Every `tid` in `0..n` is claimed at most once across all domains and maps
-				// to a disjoint destination tile; packing into `plhs` / `prhs` is coordinated within
-				// this domain by `pack_lhs_job` / `pack_rhs_job`, and distinct domains own disjoint slabs.
+				// to a disjoint destination tile; packing into `plhs` / `prhs` is coordinated
+				// within this domain by `pack_lhs_job` / `pack_rhs_job`, and distinct domains own
+				// disjoint slabs.
 				unsafe {
 					millikernel_par(
 						tid,
@@ -1939,6 +1984,8 @@ unsafe impl Millikernel for MilliPar<'_> {
 }
 
 #[inline(never)]
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 unsafe fn kernel_imp(
 	millikernel: &mut dyn Millikernel,
 
@@ -1972,7 +2019,7 @@ unsafe fn kernel_imp(
 ) {
 	let _ = mr;
 
-	let mut stack: [(
+	type StackEntry = (
 		*const (),
 		*mut (),
 		*const (),
@@ -1989,7 +2036,8 @@ unsafe fn kernel_imp(
 		bool,
 		bool,
 		bool,
-	); 16] = const { [(null(), null_mut(), null(), null_mut(), 0, 0, 0, 0, 0, 0, 0, 0, false, false, false, false); 16] };
+	);
+	let mut stack: [StackEntry; 16] = const { [(null(), null_mut(), null(), null_mut(), 0, 0, 0, 0, 0, 0, 0, 0, false, false, false, false); 16] };
 
 	stack[0] = (
 		lhs, packed_lhs, rhs, packed_rhs, row, col, nrows, ncols, 0, 0, 0, 0, false, false, false, false,
@@ -2202,7 +2250,8 @@ pub enum DstKind {
 /// times per product from one calling thread, never re-entrantly (a [`Fork`] need not be `Sync`:
 /// it is only ever used by the thread that called [`gemm_with`], and `f` never touches it), and
 /// expects the participants to see its writes made before `run` (and the caller to see theirs
-/// after it), as a fork-join barrier provides. A width of 0 or 1 is run inline by the kernel without calling `run`.
+/// after it), as a fork-join barrier provides. A width of 0 or 1 is run inline by the kernel
+/// without calling `run`.
 ///
 /// No call of `f` waits for another one, so a [`Fork`] may run the participants one after another
 /// on a single thread; it only has to be a correct fork-join, not a concurrent one.
@@ -2310,8 +2359,8 @@ pub struct DomainSlot {
 /// Caller storage that [`gemm_team`] needs, in bytes, as returned by [`gemm_team_scratch`]
 /// (the same shape as `t4a-gemm`'s `TeamScratch`, counted in bytes because this crate takes
 /// `&mut [MaybeUninit<u8>]` storage):
-/// - `per_domain`: one uninitialised buffer per L3 domain, holding the domain's shared packed
-///   LHS and RHS slabs plus the domain's job counter and pack flags (D4/D7);
+/// - `per_domain`: one uninitialised buffer per L3 domain, holding the domain's shared packed LHS
+///   and RHS slabs plus the domain's job counter and pack flags (D4/D7);
 /// - `per_member`: one buffer per participant. Always `0` here: this kernel shares both packed
 ///   operands inside a domain, so [`gemm_team`] takes no per-member storage.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -2322,7 +2371,10 @@ pub struct TeamScratch {
 
 impl TeamScratch {
 	/// No storage.
-	pub const EMPTY: Self = Self { per_domain: 0, per_member: 0 };
+	pub const EMPTY: Self = Self {
+		per_domain: 0,
+		per_member: 0,
+	};
 
 	/// A requirement large enough for either `self` or `other`.
 	#[inline]
@@ -2367,10 +2419,10 @@ fn syrk_scratch_probe() -> (usize, *const f64) {
 /// packed 8x6 AVX2 kernel.
 ///
 /// * `l` is `n x k`, column-major, row stride 1.
-/// * `c` is `n x n`, column-major, row stride 1; only rows `[i0, i0 + rows)` and
-///   the entries at or below the diagonal are read or written.
-/// * `beta` is [`Accum::Add`] to add into `C` (whose block must be initialized)
-///   or [`Accum::Replace`] to overwrite it.
+/// * `c` is `n x n`, column-major, row stride 1; only rows `[i0, i0 + rows)` and the entries at or
+///   below the diagonal are read or written.
+/// * `beta` is [`Accum::Add`] to add into `C` (whose block must be initialized) or
+///   [`Accum::Replace`] to overwrite it.
 ///
 /// The blocks are independent, and each entry's sum over the depth is the same
 /// one a whole-range call makes, so a caller may hand different rows to
@@ -2386,15 +2438,13 @@ fn syrk_scratch_probe() -> (usize, *const f64) {
 ///
 /// # Safety
 ///
-/// * `l` must be valid for reads of `n x k` column-major `f64` with row stride 1
-///   and leading dimension `lda`: `l.add((n - 1) + (k - 1) * lda)` must be in
-///   bounds when `n, k > 0`.
-/// * `c` must be valid for writes, and for reads when `beta` is [`Accum::Add`],
-///   of `n x n` column-major `f64` with row stride 1 and leading dimension `ldc`.
-/// * The `l` and `c` regions must not overlap, and the caller must have
-///   exclusive access to the rows `[i0, i0 + rows)` of `c` for the duration of
-///   the call. Sharing `c` between threads is sound only when each thread holds
-///   a different row block; `l` may be shared between them.
+/// * `l` must be valid for reads of `n x k` column-major `f64` with row stride 1 and leading
+///   dimension `lda`: `l.add((n - 1) + (k - 1) * lda)` must be in bounds when `n, k > 0`.
+/// * `c` must be valid for writes, and for reads when `beta` is [`Accum::Add`], of `n x n`
+///   column-major `f64` with row stride 1 and leading dimension `ldc`.
+/// * The `l` and `c` regions must not overlap, and the caller must have exclusive access to the
+///   rows `[i0, i0 + rows)` of `c` for the duration of the call. Sharing `c` between threads is
+///   sound only when each thread holds a different row block; `l` may be shared between them.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn syrk_lower_block(
@@ -2433,20 +2483,7 @@ pub unsafe fn syrk_lower_block(
 			mem.resize(total, 0.);
 		}
 		let (pa, pb) = mem.split_at_mut(pa_len);
-		packed_avx2::syrk_lower_block(
-			n,
-			k,
-			l,
-			lda,
-			c,
-			ldc,
-			alpha,
-			beta,
-			i0,
-			rows,
-			pa.as_mut_ptr(),
-			pb.as_mut_ptr(),
-		)
+		packed_avx2::syrk_lower_block(n, k, l, lda, c, ldc, alpha, beta, i0, rows, pa.as_mut_ptr(), pb.as_mut_ptr())
 	})
 }
 
@@ -2474,8 +2511,8 @@ pub unsafe fn syrk_lower_block(
 /// Before writing to `dst`, if:
 /// * `domains` does not contiguously partition `0..fork.width().max(1)` into non-empty ascending
 ///   ranges; or
-/// * any domain's `storage` is shorter than
-///   [`gemm_packing_bytes`]`(dtype, instr, nrows, ncols, depth)`.
+/// * any domain's `storage` is shorter than [`gemm_packing_bytes`]`(dtype, instr, nrows, ncols,
+///   depth)`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn gemm_with_packing(
 	dtype: DType,
@@ -2634,16 +2671,16 @@ pub fn gemm_team_scratch_bound(dtype: DType, instr: InstrSet, nrows: usize, ncol
 ///
 /// - **Storage.** Each `per_domain[d]` holds domain `d`'s shared packed LHS and RHS slabs and its
 ///   job counter and pack flags. The kernel neither allocates nor zero-fills it, and the calling
-///   thread never writes it (up to 256 domains; above that the caller writes each domain's
-///   counter and flags, never its slabs): every byte of `per_domain[d]` is first written by a
-///   participant of domain `d`. When every domain is cut inside one NUMA node, each domain's
-///   memory is therefore first-touched and read on that node, whatever order the [`Fork`] starts
-///   its participants in and however they are spread over the participant indices (#12).
-/// - **Work split.** The output jobs are split over the domains in proportion to their width,
-///   in order of domain index; inside a domain, members claim jobs from the domain's own counter
-///   and pack the domain's slabs cooperatively, as in [`gemm_with_scratch`]. At small depth
-///   (a depth block of at most 64) with at least two output column strips per member, a claim
-///   takes a whole strip instead of one tile (#13).
+///   thread never writes it (up to 256 domains; above that the caller writes each domain's counter
+///   and flags, never its slabs): every byte of `per_domain[d]` is first written by a participant
+///   of domain `d`. When every domain is cut inside one NUMA node, each domain's memory is
+///   therefore first-touched and read on that node, whatever order the [`Fork`] starts its
+///   participants in and however they are spread over the participant indices (#12).
+/// - **Work split.** The output jobs are split over the domains in proportion to their width, in
+///   order of domain index; inside a domain, members claim jobs from the domain's own counter and
+///   pack the domain's slabs cooperatively, as in [`gemm_with_scratch`]. At small depth (a depth
+///   block of at most 64) with at least two output column strips per member, a claim takes a whole
+///   strip instead of one tile (#13).
 /// - **Allocation.** With `per_domain.len() <= 64`, a call performs no heap allocation and no
 ///   thread-local packing memory is touched, from the very first call.
 /// - **Results.** The blocking, packing layout, and per-tile arithmetic are those of
@@ -2661,10 +2698,10 @@ pub fn gemm_team_scratch_bound(dtype: DType, instr: InstrSet, nrows: usize, ncol
 ///
 /// Before writing to `dst`, if:
 /// * `domains.len() != fork.width().max(1)` or `per_domain` is empty;
-/// * a slot names a domain outside `per_domain`, has `width == 0` or `rank >= width`, or a
-///   domain's member count differs from the `width` its members give;
-/// * any `per_domain[d]` is shorter than
-///   [`gemm_team_scratch`]`(dtype, instr, nrows, ncols, depth, _).per_domain`.
+/// * a slot names a domain outside `per_domain`, has `width == 0` or `rank >= width`, or a domain's
+///   member count differs from the `width` its members give;
+/// * any `per_domain[d]` is shorter than [`gemm_team_scratch`]`(dtype, instr, nrows, ncols, depth,
+///   _).per_domain`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn gemm_team(
 	dtype: DType,
@@ -2885,22 +2922,22 @@ pub unsafe fn gemm_with_scratch(
 /// first jobs (#12, #13):
 ///
 /// * The buffer is a 2 MiB-aligned allocation. Before the product runs, one extra [`Fork::run`]
-///   records the distinct NUMA node ids of the participants (through `getcpu`). They are sorted
-///   in ascending order; the order in which the [`Fork`] starts its members does not matter.
+///   records the distinct NUMA node ids of the participants (through `getcpu`). They are sorted in
+///   ascending order; the order in which the [`Fork`] starts its members does not matter.
 /// * Fresh pages are first-touched in 2 MiB stripes by one participant of each node: stripe `s`
 ///   (counted from the start of the buffer) belongs to `nodes[s % nodes.len()]`. The full list
 ///   therefore determines every stripe deterministically.
 /// * The range is bound to the fork's nodes with `mbind(MPOL_BIND | MPOL_MF_MOVE)` on every
 ///   product. This requests migration of pages outside the mask and prevents automatic NUMA
-///   balancing on the bound range; it does not prevent a later external `move_pages` from
-///   moving pages outside the mask (#13). On first use, growth, a node-set change, or retrying
-///   invalid placement, `move_pages` attempts to put each page on its stripe's node.
+///   balancing on the bound range; it does not prevent a later external `move_pages` from moving
+///   pages outside the mask (#13). On first use, growth, a node-set change, or retrying invalid
+///   placement, `move_pages` attempts to put each page on its stripe's node.
 /// * The kernel calls are best effort: if `getcpu` cannot report every participant's node, if a
 ///   participant's node changes between the two `Fork::run` calls, or if `move_pages`/`mbind`
 ///   fails, the placement may be partial or unchanged; later products retry it.
 /// * Off Linux, on a single-node host, and for width <= 1 no placement runs, and a fresh buffer
-///   keeps its page-sized allocation as before. A plain call using `MEM` discards any previous
-///   NUMA mapping rather than reusing a bound buffer. `PRIVATE_GEMM_X86_NUMA=0` at the first call
+///   keeps its page-sized allocation as before. A plain call using `MEM` discards any previous NUMA
+///   mapping rather than reusing a bound buffer. `PRIVATE_GEMM_X86_NUMA=0` at the first call
 ///   disables placement for same-binary A/B measurements (see [`init`]).
 ///
 /// At small depth (a depth block of at most 64) with at least two output column strips per
@@ -2910,6 +2947,8 @@ pub unsafe fn gemm_with_scratch(
 /// # Safety
 ///
 /// The same as [`gemm`]; additionally `fork` must honour the [`Fork`] contract.
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn gemm_with(
 	dtype: DType,
 	itype: IType,
@@ -2960,6 +2999,13 @@ pub unsafe fn gemm_with(
 	}
 }
 
+/// # Safety
+///
+/// The CPU must support `instr`. All pointers used by the selected operation must be valid and
+/// properly aligned for their declared types, shapes, and strides. Inputs must be initialized where
+/// read, and output writes must not alias inputs or other accesses.
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn gemm(
 	dtype: DType,
 	itype: IType,
@@ -3427,99 +3473,100 @@ unsafe fn gemm_impl(
 					diag_stride: real_diag_stride,
 				};
 
-				if plan.is_none() {
-					let microkernel = microkernel[nr - 1];
-					let pack = pack[0];
-					millikernel_colmajor(
-						microkernel,
-						pack,
-						mr,
-						nr,
-						sizeof,
-						lhs,
-						if pack_lhs { packed_lhs.as_mut_ptr() as _ } else { lhs as _ },
-						rhs,
-						if pack_rhs { packed_rhs.as_mut_ptr() as _ } else { rhs as _ },
-						nrows,
-						ncols,
-						&MillikernelInfo {
-							lhs_rs: lhs_rs * mr as isize,
-							packed_lhs_rs: if pack_lhs { (sizeof * mr * kc) as isize } else { lhs_rs * mr as isize },
-							rhs_cs: rhs_cs * nr as isize,
-							packed_rhs_cs: if pack_rhs { (sizeof * nr * kc) as isize } else { rhs_cs * nr as isize },
-							micro: info,
-						},
-						&mut Position { row: 0, col: 0 },
-					);
-				} else {
-					let (row_chunk, col_chunk, packed_lhs_rs, packed_rhs_cs) = plan.unwrap();
-
-					let all_lhs_rs = row_chunk.map(|m| m as isize * lhs_rs);
-					let all_rhs_cs = col_chunk.map(|n| n as isize * rhs_cs);
-
-					let lhs_need = packed_extent_bytes(m, &row_chunk, &packed_lhs_rs, simd_len, kc, sizeof);
-					let rhs_need = if pack_rhs {
-						packed_extent_bytes(n, &col_chunk, &packed_rhs_cs, nr, kc, sizeof)
-					} else {
-						0
-					};
-					assert!(lhs_size * size_of::<Page>() >= lhs_need);
-					assert!(rhs_size * size_of::<Page>() >= rhs_need);
-					if domain_slabs.is_some() {
-						debug_assert!(packed_lhs_rs[..4].iter().all(|&x| x == 0));
-						debug_assert!(packed_rhs_cs[..4].iter().all(|&x| x == 0));
-					}
-
-					let packed_lhs_ptr = if !pack_lhs {
-						lhs as *mut ()
-					} else if let Some(plan) = domain_slabs {
-						plan.slabs[0].packed_lhs
-					} else {
-						packed_lhs.as_mut_ptr() as *mut ()
-					};
-					let packed_rhs_ptr = if !pack_rhs {
-						rhs as *mut ()
-					} else if let Some(plan) = domain_slabs {
-						plan.slabs[0].packed_rhs
-					} else {
-						packed_rhs.as_mut_ptr() as *mut ()
-					};
-
-					// SAFETY: Packing buffers (either single-slab `packed_lhs`/`packed_rhs` or
-					// per-domain `domain_slabs`) have been asserted to cover `lhs_need` and
-					// `rhs_need`, and caller upholds operand pointer validity.
-					unsafe {
-						kernel_with(
-							ov,
-							n_threads,
-							fork,
-							scratch.as_mut(),
-							domain_slabs,
-							pack_lhs,
-							pack_rhs,
+				match plan {
+					None => {
+						let microkernel = microkernel[nr - 1];
+						let pack = pack[0];
+						millikernel_colmajor(
 							microkernel,
 							pack,
 							mr,
 							nr,
 							sizeof,
 							lhs,
-							packed_lhs_ptr,
+							if pack_lhs { packed_lhs.as_mut_ptr() as _ } else { lhs as _ },
 							rhs,
-							packed_rhs_ptr,
+							if pack_rhs { packed_rhs.as_mut_ptr() as _ } else { rhs as _ },
 							nrows,
 							ncols,
-							&row_chunk,
-							&col_chunk,
-							&all_lhs_rs,
-							&all_rhs_cs,
-							if pack_lhs { &packed_lhs_rs } else { &all_lhs_rs },
-							if pack_rhs { &packed_rhs_cs } else { &all_rhs_cs },
-							0,
-							0,
-							Position { row: 0, col: 0 },
-							&info,
-						)
-					};
+							&MillikernelInfo {
+								lhs_rs: lhs_rs * mr as isize,
+								packed_lhs_rs: if pack_lhs { (sizeof * mr * kc) as isize } else { lhs_rs * mr as isize },
+								rhs_cs: rhs_cs * nr as isize,
+								packed_rhs_cs: if pack_rhs { (sizeof * nr * kc) as isize } else { rhs_cs * nr as isize },
+								micro: info,
+							},
+							&mut Position { row: 0, col: 0 },
+						);
+					},
+					Some((row_chunk, col_chunk, packed_lhs_rs, packed_rhs_cs)) => {
+						let all_lhs_rs = row_chunk.map(|m| m as isize * lhs_rs);
+						let all_rhs_cs = col_chunk.map(|n| n as isize * rhs_cs);
+
+						let lhs_need = packed_extent_bytes(m, &row_chunk, &packed_lhs_rs, simd_len, kc, sizeof);
+						let rhs_need = if pack_rhs {
+							packed_extent_bytes(n, &col_chunk, &packed_rhs_cs, nr, kc, sizeof)
+						} else {
+							0
+						};
+						assert!(lhs_size * size_of::<Page>() >= lhs_need);
+						assert!(rhs_size * size_of::<Page>() >= rhs_need);
+						if domain_slabs.is_some() {
+							debug_assert!(packed_lhs_rs[..4].iter().all(|&x| x == 0));
+							debug_assert!(packed_rhs_cs[..4].iter().all(|&x| x == 0));
+						}
+
+						let packed_lhs_ptr = if !pack_lhs {
+							lhs as *mut ()
+						} else if let Some(plan) = domain_slabs {
+							plan.slabs[0].packed_lhs
+						} else {
+							packed_lhs.as_mut_ptr() as *mut ()
+						};
+						let packed_rhs_ptr = if !pack_rhs {
+							rhs as *mut ()
+						} else if let Some(plan) = domain_slabs {
+							plan.slabs[0].packed_rhs
+						} else {
+							packed_rhs.as_mut_ptr() as *mut ()
+						};
+
+						// SAFETY: Packing buffers (either single-slab `packed_lhs`/`packed_rhs` or
+						// per-domain `domain_slabs`) have been asserted to cover `lhs_need` and
+						// `rhs_need`, and caller upholds operand pointer validity.
+						unsafe {
+							kernel_with(
+								ov,
+								n_threads,
+								fork,
+								scratch.as_mut(),
+								domain_slabs,
+								pack_lhs,
+								pack_rhs,
+								microkernel,
+								pack,
+								mr,
+								nr,
+								sizeof,
+								lhs,
+								packed_lhs_ptr,
+								rhs,
+								packed_rhs_ptr,
+								nrows,
+								ncols,
+								&row_chunk,
+								&col_chunk,
+								&all_lhs_rs,
+								&all_rhs_cs,
+								if pack_lhs { &packed_lhs_rs } else { &all_lhs_rs },
+								if pack_rhs { &packed_rhs_cs } else { &all_rhs_cs },
+								0,
+								0,
+								Position { row: 0, col: 0 },
+								&info,
+							)
+						};
+					},
 				}
 
 				k += kc;
@@ -3949,7 +3996,7 @@ fn pack_pages_for_orientation(dtype: DType, instr: InstrSet, m: usize, n: usize,
 	let l1 = cache[0].cache_bytes / sizeof;
 	let l2 = cache[1].cache_bytes / sizeof;
 	let l3 = cache[2].cache_bytes / sizeof;
-	let kc_block = kc_block_for(&ov, l2);
+	let kc_block = kc_block_for(ov, l2);
 	let pack_b_always = ov.pack_b == PackPolicy::Always;
 	let overridden_blocking = !parallel && (ov.mc.is_some() || ov.nc.is_some());
 
@@ -4100,10 +4147,10 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 	// down to `mr`, and `simd_len` divides `mr`). `row_chunk[0]` is `m` itself up to `l3_r / 2`
 	// rows and otherwise at most `max(l3_r / 2 rounded up to row_chunk[1], 2 row_chunk[1])`;
 	// each following level whose chunk exceeds `l3_r / 2` also has a zero stride and caps the
-	// rows at its chunk. `row_chunk[1..]` does not depend on `m`. The small column-major path packs `m < l2_r`
-	// rows rounded up to `simd_len`. The packed rhs is the same with columns, and exists only
-	// for a tall product (`m >= l3_r` and `3 n <= 2 m`).
-	let kc_block = kc_block_for(&ov, l2);
+	// rows at its chunk. `row_chunk[1..]` does not depend on `m`. The small column-major path packs
+	// `m < l2_r` rows rounded up to `simd_len`. The packed rhs is the same with columns, and exists
+	// only for a tall product (`m >= l3_r` and `3 n <= 2 m`).
+	let kc_block = kc_block_for(ov, l2);
 	let pack_b_always = ov.pack_b == PackPolicy::Always;
 	let kc_max = k.min(kc_block);
 	// Avx512 f64 switches geometry at 48 rows; both are covered.
@@ -4199,12 +4246,11 @@ fn pack_pages_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize, b: 
 /// (t4a-private-gemm-x86#37, #47). It is the same query as [`gemm_stack_bytes`].
 ///
 /// The bound is:
-/// - at least the exact packing pages of every `m x n x k` product with `m <= nrows`,
-///   `n <= ncols`, `k <= depth`, so a stack of this length serves [`gemm_with_stack`] for all
-///   of them;
+/// - at least the exact packing pages of every `m x n x k` product with `m <= nrows`, `n <= ncols`,
+///   `k <= depth`, so a stack of this length serves [`gemm_with_stack`] for all of them;
 /// - non-decreasing in each of `nrows`, `ncols` and `depth`;
-/// - computed in a number of steps that does not depend on the shape, from the same cache sizes
-///   and CPU checks as the kernel, so it is valid on the host that runs the product.
+/// - computed in a number of steps that does not depend on the shape, from the same cache sizes and
+///   CPU checks as the kernel, so it is valid on the host that runs the product.
 ///
 /// Small shapes stay small (each packed operand is bounded by the rows or columns it can
 /// hold); large shapes are bounded by the L3-derived blocking. Returns `0` when any argument
@@ -4243,7 +4289,7 @@ fn pack_pages_par_bound_for_orientation(dtype: DType, instr: InstrSet, a: usize,
 
 	let mut lhs_bytes = 0usize;
 	let mut rhs_bytes = 0usize;
-	let kc_block = kc_block_for(&ov, l2);
+	let kc_block = kc_block_for(ov, l2);
 	let pack_b_always = ov.pack_b == PackPolicy::Always;
 	let kc_max = k.min(kc_block);
 	let geometries = [kernel_geometry(instr, dtype, 0), kernel_geometry(instr, dtype, usize::MAX)];
@@ -4385,6 +4431,13 @@ pub unsafe fn gemm_with_stack(
 	}
 }
 
+/// # Safety
+///
+/// The caller must provide compatible microkernel and pack routines for the CPU, valid tile and
+/// stride metadata, and aligned buffers covering all accessed tiles. Output and workspace writes
+/// must not conflict with other accesses.
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn kernel(
 	n_threads: usize,
 	microkernel: &[unsafe extern "C" fn()],
@@ -4535,48 +4588,35 @@ unsafe fn kernel_with(
 					let need_extra_gtids = !team && num_domains > MAX_STACK_DOMAINS;
 					let gtids_bytes = if need_extra_gtids { num_domains * CACHE_LINE_BYTES } else { 0 };
 
-					let (pack_tables, extra_gtids): (&mut [AtomicU8], Option<&mut [CachePaddedAtomicUsize]>) =
-						if team {
-							(&mut [][..], None)
-						} else if let Some(s) = scratch {
-							let skip = if num_domains <= 1 {
-								0
+					let (pack_tables, extra_gtids): (&mut [AtomicU8], Option<&mut [CachePaddedAtomicUsize]>) = if team {
+						(&mut [][..], None)
+					} else if let Some(s) = scratch {
+						let skip = if num_domains <= 1 {
+							0
+						} else {
+							s.tables.as_mut_ptr().align_offset(CACHE_LINE_BYTES)
+						};
+						let total_bytes = tables_bytes.saturating_add(gtids_bytes);
+						if skip <= s.tables.len() && s.tables.len() - skip >= total_bytes {
+							let base = s.tables.as_mut_ptr().add(skip);
+							// Zero-initialise the exact subslice we hand to `MilliPar`.
+							core::ptr::write_bytes(base, 0, total_bytes);
+							// SAFETY: `base` is valid for `tables_bytes` initialised zero bytes,
+							// and `AtomicU8` has size 1, align 1, and valid all-zero
+							// representation.
+							let tables = core::slice::from_raw_parts_mut(base.cast::<AtomicU8>(), tables_bytes);
+							let gtids = if need_extra_gtids {
+								let gptr = base.add(tables_bytes);
+								// SAFETY: `num_domains > 64 > 1`, so `base` is 64-byte aligned and
+								// `tables_bytes` is a multiple of 64; `gptr` is 64-byte aligned,
+								// valid for `num_domains * 64` initialised zero bytes, and
+								// `CachePaddedAtomicUsize` is `#[repr(C, align(64))]` of size 64
+								// with valid all-zero representation.
+								Some(core::slice::from_raw_parts_mut(gptr.cast::<CachePaddedAtomicUsize>(), num_domains))
 							} else {
-								s.tables.as_mut_ptr().align_offset(CACHE_LINE_BYTES)
+								None
 							};
-							let total_bytes = tables_bytes.saturating_add(gtids_bytes);
-							if skip <= s.tables.len() && s.tables.len() - skip >= total_bytes {
-								let base = s.tables.as_mut_ptr().add(skip);
-								// Zero-initialise the exact subslice we hand to `MilliPar`.
-								core::ptr::write_bytes(base, 0, total_bytes);
-								// SAFETY: `base` is valid for `tables_bytes` initialised zero bytes,
-								// and `AtomicU8` has size 1, align 1, and valid all-zero representation.
-								let tables = core::slice::from_raw_parts_mut(base.cast::<AtomicU8>(), tables_bytes);
-								let gtids = if need_extra_gtids {
-									let gptr = base.add(tables_bytes);
-									// SAFETY: `num_domains > 64 > 1`, so `base` is 64-byte aligned and
-									// `tables_bytes` is a multiple of 64; `gptr` is 64-byte aligned,
-									// valid for `num_domains * 64` initialised zero bytes, and
-									// `CachePaddedAtomicUsize` is `#[repr(C, align(64))]` of size 64
-									// with valid all-zero representation.
-									Some(core::slice::from_raw_parts_mut(gptr.cast::<CachePaddedAtomicUsize>(), num_domains))
-								} else {
-									None
-								};
-								(tables, gtids)
-							} else {
-								let tables = owned_tables.insert((0..tables_bytes).map(|_| AtomicU8::new(0)).collect());
-								let gtids = if need_extra_gtids {
-									Some(
-										owned_gtids
-											.insert((0..num_domains).map(|_| CachePaddedAtomicUsize(AtomicUsize::new(0))).collect())
-											.as_mut_slice(),
-									)
-								} else {
-									None
-								};
-								(tables.as_mut_slice(), gtids)
-							}
+							(tables, gtids)
 						} else {
 							let tables = owned_tables.insert((0..tables_bytes).map(|_| AtomicU8::new(0)).collect());
 							let gtids = if need_extra_gtids {
@@ -4589,7 +4629,20 @@ unsafe fn kernel_with(
 								None
 							};
 							(tables.as_mut_slice(), gtids)
+						}
+					} else {
+						let tables = owned_tables.insert((0..tables_bytes).map(|_| AtomicU8::new(0)).collect());
+						let gtids = if need_extra_gtids {
+							Some(
+								owned_gtids
+									.insert((0..num_domains).map(|_| CachePaddedAtomicUsize(AtomicUsize::new(0))).collect())
+									.as_mut_slice(),
+							)
+						} else {
+							None
 						};
+						(tables.as_mut_slice(), gtids)
+					};
 
 					MilliPar {
 						ov,
@@ -4661,7 +4714,7 @@ mod tests_f64 {
 
 		for pack_lhs in [false, true] {
 			for pack_rhs in [false] {
-				for alpha in [1.0.into(), 0.0.into(), 2.5.into()] {
+				for alpha in [1.0, 0.0, 2.5] {
 					let alpha: f64 = alpha;
 					for m in 1..=48usize {
 						for n in (1..=4usize).chain([5]) {
@@ -4669,12 +4722,12 @@ mod tests_f64 {
 								let acs = m.next_multiple_of(48);
 								let k = 2usize;
 
-								let packed_lhs: &mut [f64] = &mut *avec![0.0.into(); acs * k];
-								let packed_rhs: &mut [f64] = &mut *avec![0.0.into(); n.next_multiple_of(4) * k];
-								let lhs: &mut [f64] = &mut *avec![0.0.into(); cs * k];
-								let rhs: &mut [f64] = &mut *avec![0.0.into(); n * k];
-								let dst: &mut [f64] = &mut *avec![0.0.into(); cs * n];
-								let target = &mut *avec![0.0.into(); cs * n];
+								let packed_lhs: &mut [f64] = &mut avec![0.0; acs * k];
+								let packed_rhs: &mut [f64] = &mut avec![0.0; n.next_multiple_of(4) * k];
+								let lhs: &mut [f64] = &mut avec![0.0; cs * k];
+								let rhs: &mut [f64] = &mut avec![0.0; n * k];
+								let dst: &mut [f64] = &mut avec![0.0; cs * n];
+								let target = &mut *avec![0.0; cs * n];
 
 								rng.fill(lhs);
 								rng.fill(rhs);
@@ -4682,7 +4735,7 @@ mod tests_f64 {
 								for i in 0..m {
 									for j in 0..n {
 										let target = &mut target[i + cs * j];
-										let mut acc = 0.0.into();
+										let mut acc = 0.0;
 										for depth in 0..k {
 											acc = f64::mul_add(lhs[i + cs * depth], rhs[depth + k * j], acc);
 										}
@@ -4703,7 +4756,7 @@ mod tests_f64 {
 										if pack_rhs { packed_rhs.as_mut_ptr() as _ } else { rhs.as_ptr() as _ },
 										m,
 										n,
-										&mut MillikernelInfo {
+										&MillikernelInfo {
 											lhs_rs: 48 * sizeof,
 											packed_lhs_rs: if pack_lhs { 48 * sizeof * k as isize } else { 48 * sizeof },
 											rhs_cs: 4 * sizeof * k as isize,
@@ -4711,13 +4764,13 @@ mod tests_f64 {
 											micro: MicrokernelInfo {
 												flags: 0,
 												depth: k,
-												lhs_rs: 1 * sizeof,
+												lhs_rs: sizeof,
 												lhs_cs: cs as isize * sizeof,
-												rhs_rs: 1 * sizeof,
+												rhs_rs: sizeof,
 												rhs_cs: k as isize * sizeof,
 												alpha: &raw const alpha as _,
 												ptr: dst.as_mut_ptr() as _,
-												rs: 1 * sizeof,
+												rs: sizeof,
 												cs: cs as isize * sizeof,
 												row_idx: null_mut(),
 												col_idx: null_mut(),
@@ -4750,7 +4803,7 @@ mod tests_f64 {
 			}
 			for pack_lhs in [false, true] {
 				for pack_rhs in [false] {
-					for alpha in [1.0.into(), 0.0.into(), 2.5.into()] {
+					for alpha in [1.0, 0.0, 2.5] {
 						let alpha: f64 = alpha;
 						for m in (1..=48usize).chain([513]) {
 							for n in (1..=4usize).chain([512]) {
@@ -4758,12 +4811,12 @@ mod tests_f64 {
 									let acs = m.next_multiple_of(48);
 									let k = 513usize;
 
-									let packed_lhs: &mut [f64] = &mut *avec![0.0.into(); acs * k];
-									let packed_rhs: &mut [f64] = &mut *avec![0.0.into(); n.next_multiple_of(4) * k];
-									let lhs: &mut [f64] = &mut *avec![0.0.into(); cs * k];
-									let rhs: &mut [f64] = &mut *avec![0.0.into(); n * k];
-									let dst: &mut [f64] = &mut *avec![0.0.into(); cs * n];
-									let target = &mut *avec![0.0.into(); cs * n];
+									let packed_lhs: &mut [f64] = &mut avec![0.0; acs * k];
+									let packed_rhs: &mut [f64] = &mut avec![0.0; n.next_multiple_of(4) * k];
+									let lhs: &mut [f64] = &mut avec![0.0; cs * k];
+									let rhs: &mut [f64] = &mut avec![0.0; n * k];
+									let dst: &mut [f64] = &mut avec![0.0; cs * n];
+									let target = &mut *avec![0.0; cs * n];
 
 									rng.fill(lhs);
 									rng.fill(rhs);
@@ -4771,7 +4824,7 @@ mod tests_f64 {
 									for i in 0..m {
 										for j in 0..n {
 											let target = &mut target[i + cs * j];
-											let mut acc = 0.0.into();
+											let mut acc = 0.0;
 											for depth in 0..k {
 												acc = f64::mul_add(lhs[i + cs * depth], rhs[depth + k * j], acc);
 											}
@@ -4808,13 +4861,11 @@ mod tests_f64 {
 											1,
 										)
 									};
-									let mut i = 0;
-									for (&target, &dst) in core::iter::zip(&*target, &*dst) {
-										if !((target - dst).abs() < 1e-6) {
+									for (i, (&target, &dst)) in core::iter::zip(&*target, &*dst).enumerate() {
+										if (target - dst).abs().partial_cmp(&1e-6) != Some(core::cmp::Ordering::Less) {
 											dbg!(i / cs, i % cs, target, dst);
 											panic!();
 										}
-										i += 1;
 									}
 								}
 							}
@@ -4839,9 +4890,9 @@ mod tests_f64 {
 		let cs = m.next_multiple_of(8);
 		let cs = Ord::max(4096, cs);
 
-		let lhs: &mut [f64] = &mut *avec![0.0; cs * k];
-		let rhs: &mut [f64] = &mut *avec![0.0; k * n];
-		let target: &mut [f64] = &mut *avec![0.0; cs * n];
+		let lhs: &mut [f64] = &mut avec![0.0; cs * k];
+		let rhs: &mut [f64] = &mut avec![0.0; k * n];
+		let target: &mut [f64] = &mut avec![0.0; cs * n];
 
 		rng.fill(lhs);
 		rng.fill(rhs);
@@ -4914,7 +4965,7 @@ mod tests_f64 {
 							lhs_cs: cs as isize * sizeof,
 							rhs_rs: sizeof,
 							rhs_cs: k as isize * sizeof,
-							alpha: &raw const *&1.0f64 as _,
+							alpha: &1.0f64 as *const _ as _,
 							ptr: dst.as_mut_ptr() as _,
 							rs: sizeof,
 							cs: cs as isize * sizeof,
@@ -4925,13 +4976,11 @@ mod tests_f64 {
 						},
 					);
 				}
-				let mut i = 0;
-				for (&target, &dst) in core::iter::zip(&*target, &*dst) {
-					if !((target - dst).abs() < 1e-6) {
+				for (i, (&target, &dst)) in core::iter::zip(&*target, &*dst).enumerate() {
+					if (target - dst).abs().partial_cmp(&1e-6) != Some(core::cmp::Ordering::Less) {
 						dbg!(i / cs, i % cs, target, dst);
 						panic!();
 					}
-					i += 1;
 				}
 			}
 		}
@@ -4973,12 +5022,12 @@ mod tests_c64 {
 										let acs = m.next_multiple_of(len);
 										let k = 1usize;
 
-										let packed_lhs: &mut [c64] = &mut *avec![0.0.into(); acs * k];
-										let packed_rhs: &mut [c64] = &mut *avec![0.0.into(); n.next_multiple_of(4) * k];
-										let lhs: &mut [c64] = &mut *avec![0.0.into(); cs * k];
-										let rhs: &mut [c64] = &mut *avec![0.0.into(); n * k];
-										let dst: &mut [c64] = &mut *avec![0.0.into(); cs * n];
-										let target: &mut [c64] = &mut *avec![0.0.into(); cs * n];
+										let packed_lhs: &mut [c64] = &mut avec![0.0.into(); acs * k];
+										let packed_rhs: &mut [c64] = &mut avec![0.0.into(); n.next_multiple_of(4) * k];
+										let lhs: &mut [c64] = &mut avec![0.0.into(); cs * k];
+										let rhs: &mut [c64] = &mut avec![0.0.into(); n * k];
+										let dst: &mut [c64] = &mut avec![0.0.into(); cs * n];
+										let target: &mut [c64] = &mut avec![0.0.into(); cs * n];
 
 										rng.fill(cast_slice_mut::<c64, f64>(lhs));
 										rng.fill(cast_slice_mut::<c64, f64>(rhs));
@@ -5016,7 +5065,7 @@ mod tests_c64 {
 												if pack_rhs { packed_rhs.as_mut_ptr() as _ } else { rhs.as_ptr() as _ },
 												m,
 												n,
-												&mut MillikernelInfo {
+												&MillikernelInfo {
 													lhs_rs: 24 * sizeof,
 													packed_lhs_rs: 24 * sizeof * k as isize,
 													rhs_cs: 4 * sizeof * k as isize,
@@ -5024,13 +5073,13 @@ mod tests_c64 {
 													micro: MicrokernelInfo {
 														flags: ((conj_lhs as usize) << 1) | ((conj_different as usize) << 2),
 														depth: k,
-														lhs_rs: 1 * sizeof,
+														lhs_rs: sizeof,
 														lhs_cs: cs as isize * sizeof,
-														rhs_rs: 1 * sizeof,
+														rhs_rs: sizeof,
 														rhs_cs: k as isize * sizeof,
 														alpha: &raw const alpha as _,
 														ptr: dst.as_mut_ptr() as _,
-														rs: 1 * sizeof,
+														rs: sizeof,
 														cs: cs as isize * sizeof,
 														row_idx: null_mut(),
 														col_idx: null_mut(),
@@ -5041,13 +5090,11 @@ mod tests_c64 {
 												&mut Position { row: 0, col: 0 },
 											)
 										};
-										let mut i = 0;
-										for (&target, &dst) in core::iter::zip(&*target, &*dst) {
-											if !((target - dst).norm_sqr().sqrt() < 1e-6) {
+										for (i, (&target, &dst)) in core::iter::zip(&*target, &*dst).enumerate() {
+											if (target - dst).norm_sqr().sqrt().partial_cmp(&1e-6) != Some(core::cmp::Ordering::Less) {
 												dbg!(i / cs, i % cs, target, dst);
 												panic!();
 											}
-											i += 1;
 										}
 									}
 								}
@@ -5082,7 +5129,7 @@ mod tests_f32 {
 
 		for pack_lhs in [false, true] {
 			for pack_rhs in [false] {
-				for alpha in [1.0.into(), 0.0.into(), 2.5.into()] {
+				for alpha in [1.0, 0.0, 2.5] {
 					let alpha: f32 = alpha;
 					for m in 1..=96usize {
 						for n in (1..=4usize).into_iter().chain([8]) {
@@ -5090,12 +5137,12 @@ mod tests_f32 {
 								let acs = m.next_multiple_of(len);
 								let k = 1usize;
 
-								let packed_lhs: &mut [f32] = &mut *avec![0.0.into(); acs * k];
-								let packed_rhs: &mut [f32] = &mut *avec![0.0.into(); n.next_multiple_of(4) * k];
-								let lhs: &mut [f32] = &mut *avec![0.0.into(); cs * k];
-								let rhs: &mut [f32] = &mut *avec![0.0.into(); n * k];
-								let dst: &mut [f32] = &mut *avec![0.0.into(); cs * n];
-								let target = &mut *avec![0.0.into(); cs * n];
+								let packed_lhs: &mut [f32] = &mut avec![0.0; acs * k];
+								let packed_rhs: &mut [f32] = &mut avec![0.0; n.next_multiple_of(4) * k];
+								let lhs: &mut [f32] = &mut avec![0.0; cs * k];
+								let rhs: &mut [f32] = &mut avec![0.0; n * k];
+								let dst: &mut [f32] = &mut avec![0.0; cs * n];
+								let target = &mut *avec![0.0; cs * n];
 
 								rng.fill(lhs);
 								rng.fill(rhs);
@@ -5103,7 +5150,7 @@ mod tests_f32 {
 								for i in 0..m {
 									for j in 0..n {
 										let target = &mut target[i + cs * j];
-										let mut acc = 0.0.into();
+										let mut acc = 0.0;
 										for depth in 0..k {
 											acc = f32::mul_add(lhs[i + cs * depth], rhs[depth + k * j], acc);
 										}
@@ -5124,7 +5171,7 @@ mod tests_f32 {
 										if pack_rhs { packed_rhs.as_mut_ptr() as _ } else { rhs.as_ptr() as _ },
 										m,
 										n,
-										&mut MillikernelInfo {
+										&MillikernelInfo {
 											lhs_rs: 96 * sizeof,
 											packed_lhs_rs: 96 * sizeof * k as isize,
 											rhs_cs: 4 * sizeof * k as isize,
@@ -5132,13 +5179,13 @@ mod tests_f32 {
 											micro: MicrokernelInfo {
 												flags: (1 << 63),
 												depth: k,
-												lhs_rs: 1 * sizeof,
+												lhs_rs: sizeof,
 												lhs_cs: cs as isize * sizeof,
-												rhs_rs: 1 * sizeof,
+												rhs_rs: sizeof,
 												rhs_cs: k as isize * sizeof,
 												alpha: &raw const alpha as _,
 												ptr: dst.as_mut_ptr() as _,
-												rs: 1 * sizeof,
+												rs: sizeof,
 												cs: cs as isize * sizeof,
 												row_idx: null_mut(),
 												col_idx: null_mut(),
@@ -5173,9 +5220,9 @@ mod tests_f32 {
 		let cs = m.next_multiple_of(16);
 		let cs = Ord::max(4096, cs);
 
-		let lhs: &mut [f32] = &mut *avec![0.0; cs * k];
-		let rhs: &mut [f32] = &mut *avec![0.0; k * n];
-		let target: &mut [f32] = &mut *avec![0.0; cs * n];
+		let lhs: &mut [f32] = &mut avec![0.0; cs * k];
+		let rhs: &mut [f32] = &mut avec![0.0; k * n];
+		let target: &mut [f32] = &mut avec![0.0; cs * n];
 
 		rng.fill(lhs);
 		rng.fill(rhs);
@@ -5249,7 +5296,7 @@ mod tests_f32 {
 							lhs_cs: cs as isize * sizeof,
 							rhs_rs: sizeof,
 							rhs_cs: k as isize * sizeof,
-							alpha: &raw const *&1.0f32 as _,
+							alpha: &1.0f32 as *const _ as _,
 							ptr: dst.as_mut_ptr() as _,
 							rs: sizeof,
 							cs: cs as isize * sizeof,
@@ -5260,13 +5307,11 @@ mod tests_f32 {
 						},
 					)
 				}
-				let mut i = 0;
-				for (&target, &dst) in core::iter::zip(&*target, &*dst) {
-					if !((target - dst).abs() < 1e-6) {
+				for (i, (&target, &dst)) in core::iter::zip(&*target, &*dst).enumerate() {
+					if (target - dst).abs().partial_cmp(&1e-6) != Some(core::cmp::Ordering::Less) {
 						dbg!(i / cs, i % cs, target, dst);
 						panic!();
 					}
-					i += 1;
 				}
 			}
 		}
@@ -5312,14 +5357,14 @@ mod tests_c32 {
 											let acs = m.next_multiple_of(len);
 											let k = 1usize;
 
-											let packed_lhs: &mut [c32] = &mut *avec![0.0.into(); acs * k];
-											let packed_rhs: &mut [c32] = &mut *avec![0.0.into(); n.next_multiple_of(4) * k];
-											let lhs: &mut [c32] = &mut *avec![0.0.into(); cs * k];
-											let rhs: &mut [c32] = &mut *avec![0.0.into(); n * k];
-											let dst: &mut [c32] = &mut *avec![0.0.into(); cs * n];
-											let target: &mut [c32] = &mut *avec![0.0.into(); cs * n];
+											let packed_lhs: &mut [c32] = &mut avec![0.0.into(); acs * k];
+											let packed_rhs: &mut [c32] = &mut avec![0.0.into(); n.next_multiple_of(4) * k];
+											let lhs: &mut [c32] = &mut avec![0.0.into(); cs * k];
+											let rhs: &mut [c32] = &mut avec![0.0.into(); n * k];
+											let dst: &mut [c32] = &mut avec![0.0.into(); cs * n];
+											let target: &mut [c32] = &mut avec![0.0.into(); cs * n];
 
-											let diag: &mut [f32] = &mut *avec![0.0.into(); k];
+											let diag: &mut [f32] = &mut avec![0.0; k];
 
 											rng.fill(cast_slice_mut::<c32, f32>(lhs));
 											rng.fill(cast_slice_mut::<c32, f32>(rhs));
@@ -5364,7 +5409,7 @@ mod tests_c32 {
 													if pack_rhs { packed_rhs.as_mut_ptr() as _ } else { rhs.as_ptr() as _ },
 													m,
 													n,
-													&mut MillikernelInfo {
+													&MillikernelInfo {
 														lhs_rs: 48 * sizeof,
 														packed_lhs_rs: 48 * sizeof * k as isize,
 														rhs_cs: 4 * sizeof * k as isize,
@@ -5372,13 +5417,13 @@ mod tests_c32 {
 														micro: MicrokernelInfo {
 															flags: ((conj_lhs as usize) << 1) | ((conj_different as usize) << 2),
 															depth: k,
-															lhs_rs: 1 * sizeof,
+															lhs_rs: sizeof,
 															lhs_cs: cs as isize * sizeof,
-															rhs_rs: 1 * sizeof,
+															rhs_rs: sizeof,
 															rhs_cs: k as isize * sizeof,
 															alpha: &raw const alpha as _,
 															ptr: dst.as_mut_ptr() as _,
-															rs: 1 * sizeof,
+															rs: sizeof,
 															cs: cs as isize * sizeof,
 															row_idx: null_mut(),
 															col_idx: null_mut(),
@@ -5389,13 +5434,11 @@ mod tests_c32 {
 													&mut Position { row: 0, col: 0 },
 												)
 											};
-											let mut i = 0;
-											for (&target, &dst) in core::iter::zip(&*target, &*dst) {
-												if !((target - dst).norm_sqr().sqrt() < 1e-4) {
+											for (i, (&target, &dst)) in core::iter::zip(&*target, &*dst).enumerate() {
+												if (target - dst).norm_sqr().sqrt().partial_cmp(&1e-4) != Some(core::cmp::Ordering::Less) {
 													dbg!(i / cs, i % cs, target, dst);
 													panic!();
 												}
-												i += 1;
 											}
 										}
 									}
@@ -5448,14 +5491,14 @@ mod tests_c32_lower {
 											let acs = m.next_multiple_of(len);
 											let k = 1usize;
 
-											let packed_lhs: &mut [c32] = &mut *avec![0.0.into(); acs * k];
-											let packed_rhs: &mut [c32] = &mut *avec![0.0.into(); n.next_multiple_of(4) * k];
-											let lhs: &mut [c32] = &mut *avec![0.0.into(); cs * k];
-											let rhs: &mut [c32] = &mut *avec![0.0.into(); n * k];
-											let dst: &mut [c32] = &mut *avec![0.0.into(); cs * n];
-											let target: &mut [c32] = &mut *avec![0.0.into(); cs * n];
+											let packed_lhs: &mut [c32] = &mut avec![0.0.into(); acs * k];
+											let packed_rhs: &mut [c32] = &mut avec![0.0.into(); n.next_multiple_of(4) * k];
+											let lhs: &mut [c32] = &mut avec![0.0.into(); cs * k];
+											let rhs: &mut [c32] = &mut avec![0.0.into(); n * k];
+											let dst: &mut [c32] = &mut avec![0.0.into(); cs * n];
+											let target: &mut [c32] = &mut avec![0.0.into(); cs * n];
 
-											let diag: &mut [f32] = &mut *avec![0.0.into(); k];
+											let diag: &mut [f32] = &mut avec![0.0; k];
 
 											rng.fill(cast_slice_mut::<c32, f32>(lhs));
 											rng.fill(cast_slice_mut::<c32, f32>(rhs));
@@ -5503,7 +5546,7 @@ mod tests_c32_lower {
 													if pack_rhs { packed_rhs.as_mut_ptr() as _ } else { rhs.as_ptr() as _ },
 													m,
 													n,
-													&mut MillikernelInfo {
+													&MillikernelInfo {
 														lhs_rs: 48 * sizeof,
 														packed_lhs_rs: 48 * sizeof * k as isize,
 														rhs_cs: 4 * sizeof * k as isize,
@@ -5511,13 +5554,13 @@ mod tests_c32_lower {
 														micro: MicrokernelInfo {
 															flags: ((conj_lhs as usize) << 1) | ((conj_different as usize) << 2) | (1 << 3),
 															depth: k,
-															lhs_rs: 1 * sizeof,
+															lhs_rs: sizeof,
 															lhs_cs: cs as isize * sizeof,
-															rhs_rs: 1 * sizeof,
+															rhs_rs: sizeof,
 															rhs_cs: k as isize * sizeof,
 															alpha: &raw const alpha as _,
 															ptr: dst.as_mut_ptr() as _,
-															rs: 1 * sizeof,
+															rs: sizeof,
 															cs: cs as isize * sizeof,
 															row_idx: null_mut(),
 															col_idx: null_mut(),
@@ -5528,13 +5571,11 @@ mod tests_c32_lower {
 													&mut Position { row: 0, col: 0 },
 												)
 											};
-											let mut i = 0;
-											for (&target, &dst) in core::iter::zip(&*target, &*dst) {
-												if !((target - dst).norm_sqr().sqrt() < 1e-4) {
+											for (i, (&target, &dst)) in core::iter::zip(&*target, &*dst).enumerate() {
+												if (target - dst).norm_sqr().sqrt().partial_cmp(&1e-4) != Some(core::cmp::Ordering::Less) {
 													dbg!(i / cs, i % cs, target, dst);
 													panic!();
 												}
-												i += 1;
 											}
 										}
 									}
@@ -5573,14 +5614,14 @@ mod tests_c32_lower {
 											let acs = m.next_multiple_of(len);
 											let k = 1usize;
 
-											let packed_lhs: &mut [c32] = &mut *avec![0.0.into(); acs * k];
-											let packed_rhs: &mut [c32] = &mut *avec![0.0.into(); n.next_multiple_of(4) * k];
-											let lhs: &mut [c32] = &mut *avec![0.0.into(); cs * k];
-											let rhs: &mut [c32] = &mut *avec![0.0.into(); n * k];
-											let dst: &mut [c32] = &mut *avec![0.0.into(); cs * n];
-											let target: &mut [c32] = &mut *avec![0.0.into(); cs * n];
+											let packed_lhs: &mut [c32] = &mut avec![0.0.into(); acs * k];
+											let packed_rhs: &mut [c32] = &mut avec![0.0.into(); n.next_multiple_of(4) * k];
+											let lhs: &mut [c32] = &mut avec![0.0.into(); cs * k];
+											let rhs: &mut [c32] = &mut avec![0.0.into(); n * k];
+											let dst: &mut [c32] = &mut avec![0.0.into(); cs * n];
+											let target: &mut [c32] = &mut avec![0.0.into(); cs * n];
 
-											let diag: &mut [f32] = &mut *avec![0.0.into(); k];
+											let diag: &mut [f32] = &mut avec![0.0; k];
 
 											rng.fill(cast_slice_mut::<c32, f32>(lhs));
 											rng.fill(cast_slice_mut::<c32, f32>(rhs));
@@ -5628,7 +5669,7 @@ mod tests_c32_lower {
 													if pack_rhs { packed_rhs.as_mut_ptr() as _ } else { rhs.as_ptr() as _ },
 													m,
 													n,
-													&mut MillikernelInfo {
+													&MillikernelInfo {
 														lhs_rs: 12 * sizeof,
 														packed_lhs_rs: 12 * sizeof * k as isize,
 														rhs_cs: 4 * sizeof * k as isize,
@@ -5636,13 +5677,13 @@ mod tests_c32_lower {
 														micro: MicrokernelInfo {
 															flags: ((conj_lhs as usize) << 1) | ((conj_different as usize) << 2) | (1 << 3),
 															depth: k,
-															lhs_rs: 1 * sizeof,
+															lhs_rs: sizeof,
 															lhs_cs: cs as isize * sizeof,
-															rhs_rs: 1 * sizeof,
+															rhs_rs: sizeof,
 															rhs_cs: k as isize * sizeof,
 															alpha: &raw const alpha as _,
 															ptr: dst.as_mut_ptr() as _,
-															rs: 1 * sizeof,
+															rs: sizeof,
 															cs: cs as isize * sizeof,
 															row_idx: null_mut(),
 															col_idx: null_mut(),
@@ -5653,13 +5694,11 @@ mod tests_c32_lower {
 													&mut Position { row: 0, col: 0 },
 												)
 											};
-											let mut i = 0;
-											for (&target, &dst) in core::iter::zip(&*target, &*dst) {
-												if !((target - dst).norm_sqr().sqrt() < 1e-4) {
+											for (i, (&target, &dst)) in core::iter::zip(&*target, &*dst).enumerate() {
+												if (target - dst).norm_sqr().sqrt().partial_cmp(&1e-4) != Some(core::cmp::Ordering::Less) {
 													dbg!(i / cs, i % cs, target, dst);
 													panic!();
 												}
-												i += 1;
 											}
 										}
 									}
@@ -5707,17 +5746,17 @@ mod tests_c32_lower_add {
 									let k = 1usize;
 									dbg!(m, n, k, diag_scale, conj_lhs, conj_rhs);
 
-									let packed_lhs: &mut [c64] = &mut *avec![0.0.into(); acs * k];
-									let packed_rhs: &mut [c64] = &mut *avec![0.0.into(); n.next_multiple_of(4) * k];
-									let lhs: &mut [c64] = &mut *avec![0.0.into(); m * k];
-									let rhs: &mut [c64] = &mut *avec![0.0.into(); n * k];
-									let dst: &mut [c64] = &mut *avec![0.0.into(); cs * n];
+									let packed_lhs: &mut [c64] = &mut avec![0.0.into(); acs * k];
+									let packed_rhs: &mut [c64] = &mut avec![0.0.into(); n.next_multiple_of(4) * k];
+									let lhs: &mut [c64] = &mut avec![0.0.into(); m * k];
+									let rhs: &mut [c64] = &mut avec![0.0.into(); n * k];
+									let dst: &mut [c64] = &mut avec![0.0.into(); cs * n];
 									rng.fill(cast_slice_mut::<c64, f64>(dst));
 
-									let target0: &mut [c64] = &mut *dst.to_vec();
-									let target1: &mut [c64] = &mut *dst.to_vec();
+									let target0: &mut [c64] = &mut dst.to_vec();
+									let target1: &mut [c64] = &mut dst.to_vec();
 
-									let diag: &mut [c64] = &mut *avec![0.0.into(); k];
+									let diag: &mut [c64] = &mut avec![0.0.into(); k];
 
 									rng.fill(cast_slice_mut::<c64, f64>(lhs));
 									rng.fill(cast_slice_mut::<c64, f64>(rhs));
@@ -5782,13 +5821,11 @@ mod tests_c32_lower_add {
 										)
 									};
 
-									let mut i = 0;
-									for (&target, &dst) in core::iter::zip(&*target0, &*dst) {
-										if !((target - dst).norm_sqr().sqrt() < 1e-4) {
+									for (i, (&target, &dst)) in core::iter::zip(&*target0, &*dst).enumerate() {
+										if (target - dst).norm_sqr().sqrt().partial_cmp(&1e-4) != Some(core::cmp::Ordering::Less) {
 											dbg!(i / cs, i % cs, target, dst);
 											panic!();
 										}
-										i += 1;
 									}
 								}
 							}
@@ -5824,15 +5861,15 @@ mod tests_c32_lower_add {
 									let k = 4005usize;
 									dbg!(m, n, k, diag_scale, conj_lhs, conj_rhs);
 
-									let lhs: &mut [c64] = &mut *avec![0.0.into(); cs * k];
-									let rhs: &mut [c64] = &mut *avec![0.0.into(); n * cs];
-									let dst: &mut [c64] = &mut *avec![0.0.into(); cs * n];
+									let lhs: &mut [c64] = &mut avec![0.0.into(); cs * k];
+									let rhs: &mut [c64] = &mut avec![0.0.into(); n * cs];
+									let dst: &mut [c64] = &mut avec![0.0.into(); cs * n];
 									rng.fill(cast_slice_mut::<c64, f64>(dst));
 
-									let target0: &mut [c64] = &mut *dst.to_vec();
-									let target1: &mut [c64] = &mut *dst.to_vec();
+									let target0: &mut [c64] = &mut dst.to_vec();
+									let target1: &mut [c64] = &mut dst.to_vec();
 
-									let diag: &mut [c64] = &mut *avec![0.0.into(); k];
+									let diag: &mut [c64] = &mut avec![0.0.into(); k];
 
 									rng.fill(cast_slice_mut::<c64, f64>(lhs));
 									rng.fill(cast_slice_mut::<c64, f64>(rhs));
@@ -5897,13 +5934,11 @@ mod tests_c32_lower_add {
 										)
 									};
 
-									let mut i = 0;
-									for (&target, &dst) in core::iter::zip(&*target0, &*dst) {
-										if !((target - dst).norm_sqr().sqrt() < 1e-8) {
+									for (i, (&target, &dst)) in core::iter::zip(&*target0, &*dst).enumerate() {
+										if (target - dst).norm_sqr().sqrt().partial_cmp(&1e-8) != Some(core::cmp::Ordering::Less) {
 											dbg!(i / cs, i % cs, target, dst);
 											panic!();
 										}
-										i += 1;
 									}
 								}
 							}
@@ -5954,14 +5989,14 @@ mod tests_c32_upper {
 											let acs = m.next_multiple_of(len);
 											let k = 1usize;
 
-											let packed_lhs: &mut [c32] = &mut *avec![0.0.into(); acs * k];
-											let packed_rhs: &mut [c32] = &mut *avec![0.0.into(); n.next_multiple_of(4) * k];
-											let lhs: &mut [c32] = &mut *avec![0.0.into(); cs * k];
-											let rhs: &mut [c32] = &mut *avec![0.0.into(); n * k];
-											let dst: &mut [c32] = &mut *avec![0.0.into(); cs * n];
-											let target: &mut [c32] = &mut *avec![0.0.into(); cs * n];
+											let packed_lhs: &mut [c32] = &mut avec![0.0.into(); acs * k];
+											let packed_rhs: &mut [c32] = &mut avec![0.0.into(); n.next_multiple_of(4) * k];
+											let lhs: &mut [c32] = &mut avec![0.0.into(); cs * k];
+											let rhs: &mut [c32] = &mut avec![0.0.into(); n * k];
+											let dst: &mut [c32] = &mut avec![0.0.into(); cs * n];
+											let target: &mut [c32] = &mut avec![0.0.into(); cs * n];
 
-											let diag: &mut [f32] = &mut *avec![0.0.into(); k];
+											let diag: &mut [f32] = &mut avec![0.0; k];
 
 											rng.fill(cast_slice_mut::<c32, f32>(lhs));
 											rng.fill(cast_slice_mut::<c32, f32>(rhs));
@@ -6009,7 +6044,7 @@ mod tests_c32_upper {
 													if pack_rhs { packed_rhs.as_mut_ptr() as _ } else { rhs.as_ptr() as _ },
 													m,
 													n,
-													&mut MillikernelInfo {
+													&MillikernelInfo {
 														lhs_rs: 48 * sizeof,
 														packed_lhs_rs: 48 * sizeof * k as isize,
 														rhs_cs: 4 * sizeof * k as isize,
@@ -6017,13 +6052,13 @@ mod tests_c32_upper {
 														micro: MicrokernelInfo {
 															flags: ((conj_lhs as usize) << 1) | ((conj_different as usize) << 2) | (1 << 4),
 															depth: k,
-															lhs_rs: 1 * sizeof,
+															lhs_rs: sizeof,
 															lhs_cs: cs as isize * sizeof,
-															rhs_rs: 1 * sizeof,
+															rhs_rs: sizeof,
 															rhs_cs: k as isize * sizeof,
 															alpha: &raw const alpha as _,
 															ptr: dst.as_mut_ptr() as _,
-															rs: 1 * sizeof,
+															rs: sizeof,
 															cs: cs as isize * sizeof,
 															row_idx: null_mut(),
 															col_idx: null_mut(),
@@ -6034,13 +6069,11 @@ mod tests_c32_upper {
 													&mut Position { row: 0, col: 0 },
 												)
 											};
-											let mut i = 0;
-											for (&target, &dst) in core::iter::zip(&*target, &*dst) {
-												if !((target - dst).norm_sqr().sqrt() < 1e-4) {
+											for (i, (&target, &dst)) in core::iter::zip(&*target, &*dst).enumerate() {
+												if (target - dst).norm_sqr().sqrt().partial_cmp(&1e-4) != Some(core::cmp::Ordering::Less) {
 													dbg!(i / cs, i % cs, target, dst);
 													panic!();
 												}
-												i += 1;
 											}
 										}
 									}
@@ -6262,14 +6295,14 @@ mod tests_c32_gather_scatter {
 											let acs = m.next_multiple_of(len);
 											let k = 1usize;
 
-											let packed_lhs: &mut [c32] = &mut *avec![0.0.into(); acs * k];
-											let packed_rhs: &mut [c32] = &mut *avec![0.0.into(); n.next_multiple_of(4) * k];
-											let lhs: &mut [c32] = &mut *avec![0.0.into(); cs * k];
-											let rhs: &mut [c32] = &mut *avec![0.0.into(); n * k];
-											let dst: &mut [c32] = &mut *avec![0.0.into(); 2 * cs * n];
-											let target: &mut [c32] = &mut *avec![0.0.into(); 2 * cs * n];
+											let packed_lhs: &mut [c32] = &mut avec![0.0.into(); acs * k];
+											let packed_rhs: &mut [c32] = &mut avec![0.0.into(); n.next_multiple_of(4) * k];
+											let lhs: &mut [c32] = &mut avec![0.0.into(); cs * k];
+											let rhs: &mut [c32] = &mut avec![0.0.into(); n * k];
+											let dst: &mut [c32] = &mut avec![0.0.into(); 2 * cs * n];
+											let target: &mut [c32] = &mut avec![0.0.into(); 2 * cs * n];
 
-											let diag: &mut [f32] = &mut *avec![0.0.into(); k];
+											let diag: &mut [f32] = &mut avec![0.0; k];
 
 											rng.fill(cast_slice_mut::<c32, f32>(lhs));
 											rng.fill(cast_slice_mut::<c32, f32>(rhs));
@@ -6317,7 +6350,7 @@ mod tests_c32_gather_scatter {
 													if pack_rhs { packed_rhs.as_mut_ptr() as _ } else { rhs.as_ptr() as _ },
 													m,
 													n,
-													&mut MillikernelInfo {
+													&MillikernelInfo {
 														lhs_rs: 48 * sizeof,
 														packed_lhs_rs: 48 * sizeof * k as isize,
 														rhs_cs: 4 * sizeof * k as isize,
@@ -6325,9 +6358,9 @@ mod tests_c32_gather_scatter {
 														micro: MicrokernelInfo {
 															flags: ((conj_lhs as usize) << 1) | ((conj_different as usize) << 2) | (1 << 4),
 															depth: k,
-															lhs_rs: 1 * sizeof,
+															lhs_rs: sizeof,
 															lhs_cs: cs as isize * sizeof,
-															rhs_rs: 1 * sizeof,
+															rhs_rs: sizeof,
 															rhs_cs: k as isize * sizeof,
 															alpha: &raw const alpha as _,
 															ptr: dst.as_mut_ptr() as _,
@@ -6342,13 +6375,11 @@ mod tests_c32_gather_scatter {
 													&mut Position { row: 0, col: 0 },
 												)
 											};
-											let mut i = 0;
-											for (&target, &dst) in core::iter::zip(&*target, &*dst) {
-												if !((target - dst).norm_sqr().sqrt() < 1e-4) {
+											for (i, (&target, &dst)) in core::iter::zip(&*target, &*dst).enumerate() {
+												if (target - dst).norm_sqr().sqrt().partial_cmp(&1e-4) != Some(core::cmp::Ordering::Less) {
 													dbg!(i / cs, i % cs, target, dst);
 													panic!();
 												}
-												i += 1;
 											}
 										}
 									}
@@ -6393,14 +6424,14 @@ mod tests_c32_gather_scatter {
 											let acs = m.next_multiple_of(len);
 											let k = 1usize;
 
-											let packed_lhs: &mut [c32] = &mut *avec![0.0.into(); acs * k];
-											let packed_rhs: &mut [c32] = &mut *avec![0.0.into(); n.next_multiple_of(4) * k];
-											let lhs: &mut [c32] = &mut *avec![0.0.into(); cs * k];
-											let rhs: &mut [c32] = &mut *avec![0.0.into(); n * k];
-											let dst: &mut [c32] = &mut *avec![0.0.into(); 2 * cs * n];
-											let target: &mut [c32] = &mut *avec![0.0.into(); 2 * cs * n];
+											let packed_lhs: &mut [c32] = &mut avec![0.0.into(); acs * k];
+											let packed_rhs: &mut [c32] = &mut avec![0.0.into(); n.next_multiple_of(4) * k];
+											let lhs: &mut [c32] = &mut avec![0.0.into(); cs * k];
+											let rhs: &mut [c32] = &mut avec![0.0.into(); n * k];
+											let dst: &mut [c32] = &mut avec![0.0.into(); 2 * cs * n];
+											let target: &mut [c32] = &mut avec![0.0.into(); 2 * cs * n];
 
-											let diag: &mut [f32] = &mut *avec![0.0.into(); k];
+											let diag: &mut [f32] = &mut avec![0.0; k];
 
 											rng.fill(cast_slice_mut::<c32, f32>(lhs));
 											rng.fill(cast_slice_mut::<c32, f32>(rhs));
@@ -6448,18 +6479,20 @@ mod tests_c32_gather_scatter {
 													if pack_rhs { packed_rhs.as_mut_ptr() as _ } else { rhs.as_ptr() as _ },
 													m,
 													n,
-													&mut MillikernelInfo {
+													&MillikernelInfo {
 														lhs_rs: 48 * sizeof,
 														packed_lhs_rs: 48 * sizeof * k as isize,
 														rhs_cs: 4 * sizeof * k as isize,
 														packed_rhs_cs: 4 * sizeof * k as isize,
 														micro: MicrokernelInfo {
 															flags: ((conj_lhs as usize) << 1)
-																| ((conj_different as usize) << 2) | (1 << 4) | (1 << 5),
+																| ((conj_different as usize) << 2)
+																| (1 << 4)
+																| (1 << 5),
 															depth: k,
-															lhs_rs: 1 * sizeof,
+															lhs_rs: sizeof,
 															lhs_cs: cs as isize * sizeof,
-															rhs_rs: 1 * sizeof,
+															rhs_rs: sizeof,
 															rhs_cs: k as isize * sizeof,
 															alpha: &raw const alpha as _,
 															ptr: dst.as_mut_ptr() as _,
@@ -6474,13 +6507,11 @@ mod tests_c32_gather_scatter {
 													&mut Position { row: 0, col: 0 },
 												)
 											};
-											let mut i = 0;
-											for (&target, &dst) in core::iter::zip(&*target, &*dst) {
-												if !((target - dst).norm_sqr().sqrt() < 1e-4) {
+											for (i, (&target, &dst)) in core::iter::zip(&*target, &*dst).enumerate() {
+												if (target - dst).norm_sqr().sqrt().partial_cmp(&1e-4) != Some(core::cmp::Ordering::Less) {
 													dbg!(i / cs, i % cs, target, dst);
 													panic!();
 												}
-												i += 1;
 											}
 										}
 									}
@@ -6525,14 +6556,14 @@ mod tests_c32_gather_scatter {
 											let acs = m.next_multiple_of(len);
 											let k = 1usize;
 
-											let packed_lhs: &mut [c32] = &mut *avec![0.0.into(); acs * k];
-											let packed_rhs: &mut [c32] = &mut *avec![0.0.into(); n.next_multiple_of(4) * k];
-											let lhs: &mut [c32] = &mut *avec![0.0.into(); 2 * cs * k];
-											let rhs: &mut [c32] = &mut *avec![0.0.into(); n * k];
-											let dst: &mut [c32] = &mut *avec![0.0.into(); 2 * cs * n];
-											let target: &mut [c32] = &mut *avec![0.0.into(); 2 * cs * n];
+											let packed_lhs: &mut [c32] = &mut avec![0.0.into(); acs * k];
+											let packed_rhs: &mut [c32] = &mut avec![0.0.into(); n.next_multiple_of(4) * k];
+											let lhs: &mut [c32] = &mut avec![0.0.into(); 2 * cs * k];
+											let rhs: &mut [c32] = &mut avec![0.0.into(); n * k];
+											let dst: &mut [c32] = &mut avec![0.0.into(); 2 * cs * n];
+											let target: &mut [c32] = &mut avec![0.0.into(); 2 * cs * n];
 
-											let diag: &mut [f32] = &mut *avec![0.0.into(); k];
+											let diag: &mut [f32] = &mut avec![0.0; k];
 
 											rng.fill(cast_slice_mut::<c32, f32>(lhs));
 											rng.fill(cast_slice_mut::<c32, f32>(rhs));
@@ -6580,19 +6611,21 @@ mod tests_c32_gather_scatter {
 													if pack_rhs { packed_rhs.as_mut_ptr() as _ } else { rhs.as_ptr() as _ },
 													m,
 													n,
-													&mut MillikernelInfo {
+													&MillikernelInfo {
 														lhs_rs: 48 * sizeof,
 														packed_lhs_rs: 48 * sizeof * k as isize,
 														rhs_cs: 4 * sizeof * k as isize,
 														packed_rhs_cs: 4 * sizeof * k as isize,
 														micro: MicrokernelInfo {
 															flags: ((conj_lhs as usize) * FLAGS_CONJ_LHS)
-																| ((conj_different as usize) * FLAGS_CONJ_NEQ) | (1 * FLAGS_UPPER)
-																| (1 * FLAGS_32BIT_IDX) | (1 * FLAGS_CPLX),
+																| ((conj_different as usize) * FLAGS_CONJ_NEQ)
+																| FLAGS_UPPER
+																| FLAGS_32BIT_IDX
+																| FLAGS_CPLX,
 															depth: k,
 															lhs_rs: 2 * sizeof,
 															lhs_cs: 2 * cs as isize * sizeof,
-															rhs_rs: 1 * sizeof,
+															rhs_rs: sizeof,
 															rhs_cs: k as isize * sizeof,
 															alpha: &raw const alpha as _,
 															ptr: dst.as_mut_ptr() as _,
@@ -6607,13 +6640,11 @@ mod tests_c32_gather_scatter {
 													&mut Position { row: 0, col: 0 },
 												)
 											};
-											let mut i = 0;
-											for (&target, &dst) in core::iter::zip(&*target, &*dst) {
-												if !((target - dst).norm_sqr().sqrt() < 1e-4) {
+											for (i, (&target, &dst)) in core::iter::zip(&*target, &*dst).enumerate() {
+												if (target - dst).norm_sqr().sqrt().partial_cmp(&1e-4) != Some(core::cmp::Ordering::Less) {
 													dbg!(i / cs, i % cs, target, dst);
 													panic!();
 												}
-												i += 1;
 											}
 										}
 									}
@@ -7042,7 +7073,9 @@ mod packing_storage_tests {
 	/// on a grid (the exact internal query is the oracle), and never decrease along any axis.
 	#[test]
 	fn monotone_queries_cover_exact_pages_on_grid() {
-		let dims = [1, 2, 7, 23, 24, 31, 32, 33, 47, 48, 49, 64, 65, 96, 128, 200, 257, 512, 513, 514, 1024, 2049, 4096];
+		let dims = [
+			1, 2, 7, 23, 24, 31, 32, 33, 47, 48, 49, 64, 65, 96, 128, 200, 257, 512, 513, 514, 1024, 2049, 4096,
+		];
 		let depths = [1, 2, 16, 32, 33, 64, 65, 255, 257, 511, 512, 513, 514, 1023, 1024];
 		for instr in [InstrSet::Avx256, InstrSet::Avx512] {
 			for dtype in [DType::F32, DType::F64, DType::C32, DType::C64] {
@@ -7090,7 +7123,8 @@ mod packing_storage_tests {
 	}
 
 	/// With the Haswell packed AVX2 f64 and f32 drivers forced on, `gemm_with_stack` still matches
-	/// `gemm(..., 1)` bit-for-bit across small, medium, and multi-k shapes using shape-sized stacks.
+	/// `gemm(..., 1)` bit-for-bit across small, medium, and multi-k shapes using shape-sized
+	/// stacks.
 	#[test]
 	fn forced_packed_avx2_drivers_match_gemm_with_shape_sized_stack() {
 		if !std::arch::is_x86_feature_detected!("avx2") || !std::arch::is_x86_feature_detected!("fma") {
@@ -7471,19 +7505,42 @@ mod tests_milli_par_tiling {
 
 				// A tall block of the exact height `gemm_impl` hands to `MilliPar::call`.
 				let tall = milli_par_tiling(block_rows, 32, depth, mr, nr, sizeof, n_threads, l3_bytes, &GemmOverrides::default());
-				assert!(tall.tall, "expected tall=true for l3_bytes={l3_bytes}, depth={depth}, block_rows={block_rows}");
+				assert!(
+					tall.tall,
+					"expected tall=true for l3_bytes={l3_bytes}, depth={depth}, block_rows={block_rows}"
+				);
 				assert!(!tall.wide);
 				assert_eq!(tall.mf, 16 / expected_f);
 				assert_eq!(tall.nf, 32 / nr);
 
 				// Same height, square shape (`nrows < 3 * ncols / 2`): tall must stay false.
-				let square = milli_par_tiling(block_rows, block_rows, depth, mr, nr, sizeof, n_threads, l3_bytes, &GemmOverrides::default());
+				let square = milli_par_tiling(
+					block_rows,
+					block_rows,
+					depth,
+					mr,
+					nr,
+					sizeof,
+					n_threads,
+					l3_bytes,
+					&GemmOverrides::default(),
+				);
 				assert!(!square.tall, "square full-L3 block must not trigger tall");
 				assert!(!square.wide);
 
 				// Same height, just below the 3/2 aspect ratio boundary: tall must stay false.
 				let ncols_too_wide = (2 * block_rows) / 3 + 2;
-				let not_tall_enough = milli_par_tiling(block_rows, ncols_too_wide, depth, mr, nr, sizeof, n_threads, l3_bytes, &GemmOverrides::default());
+				let not_tall_enough = milli_par_tiling(
+					block_rows,
+					ncols_too_wide,
+					depth,
+					mr,
+					nr,
+					sizeof,
+					n_threads,
+					l3_bytes,
+					&GemmOverrides::default(),
+				);
 				assert!(!not_tall_enough.tall);
 
 				// Tall aspect ratio, one row short of the L3 block threshold: tall must stay false.

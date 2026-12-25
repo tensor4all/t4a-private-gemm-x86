@@ -142,6 +142,8 @@ unsafe fn step<const COLS: usize>(sums: &mut [[f64; MR]; COLS], a: &[f64; MR], b
 // edge buffer in the caller. Keep the three update bits in one argument.
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
 #[inline(never)]
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 unsafe fn tile(a: *const f64, b: *const f64, c: *mut f64, ldc_bytes: usize, depth: usize, alpha: f64, partial: *mut f64, flags: usize) {
 	let mut sums = if flags & RESUME == 0 {
 		[[0.; MR]; NR]
@@ -259,6 +261,8 @@ unsafe fn pack_rhs_t(b: *const f64, ldb: usize, pb: *mut f64, cols: usize, depth
 // matrix extents, C is disjoint and writable (initialized for Add), and both
 // scratch regions are disjoint, writable and have the specified capacities.
 #[target_feature(enable = "avx2,fma")]
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn multiply(
 	m: usize,
 	n: usize,
@@ -310,7 +314,7 @@ pub(super) unsafe fn multiply(
 				let k0 = group + offset;
 				let depth = (group_depth - offset).min(kc);
 				let last = offset + depth == group_depth;
-				let flags = usize::from(add) * ADD | usize::from(offset != 0) * RESUME | usize::from(last) * FINISH;
+				let flags = (usize::from(add) * ADD) | (usize::from(offset != 0) * RESUME) | (usize::from(last) * FINISH);
 				pack_rhs(b.add(k0 + j0 * ldb), ldb, pb, cols, depth);
 				for i0 in (0..m).step_by(mc) {
 					let rows = (m - i0).min(mc);
@@ -357,6 +361,8 @@ pub(super) unsafe fn multiply(
 // and valid for the stated dimensions, as in multiply.
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 unsafe fn add_rank_one(m: usize, n: usize, a: *const f64, b: *const f64, ldb: usize, c: *mut f64, ldc: usize, alpha: f64) {
 	use core::arch::x86_64::{_mm256_add_pd, _mm256_mul_pd, _mm256_setzero_pd};
 	let factor = _mm256_set1_pd(alpha);

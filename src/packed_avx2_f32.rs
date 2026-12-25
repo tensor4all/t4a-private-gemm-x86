@@ -69,6 +69,8 @@ unsafe fn step(sums: &mut [[f32; MR]; NR], a: &[f32; MR], b: &[f32; NR]) {
 // edge buffer in the caller. Keep the three update bits in one argument.
 #[cfg_attr(target_arch = "x86_64", target_feature(enable = "avx2,fma"))]
 #[inline(never)]
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 unsafe fn tile(a: *const f32, b: *const f32, c: *mut f32, ldc_bytes: usize, depth: usize, alpha: f32, partial: *mut f32, flags: usize) {
 	let mut sums = if flags & RESUME == 0 {
 		[[0.; MR]; NR]
@@ -166,6 +168,8 @@ unsafe fn pack_rhs(b: *const f32, ldb: usize, pb: *mut f32, cols: usize, depth: 
 // matrix extents, C is disjoint and writable (initialized for Add), and both
 // scratch regions are disjoint, writable and have the specified capacities.
 #[target_feature(enable = "avx2,fma")]
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn multiply(
 	m: usize,
 	n: usize,
@@ -218,7 +222,7 @@ pub(super) unsafe fn multiply(
 				let k0 = group + offset;
 				let depth = (group_depth - offset).min(kc);
 				let last = offset + depth == group_depth;
-				let flags = usize::from(add) * ADD | usize::from(offset != 0) * RESUME | usize::from(last) * FINISH;
+				let flags = (usize::from(add) * ADD) | (usize::from(offset != 0) * RESUME) | (usize::from(last) * FINISH);
 				pack_rhs(b.add(k0 + j0 * ldb), ldb, pb, cols, depth);
 				for i0 in (0..m).step_by(mc) {
 					let rows = (m - i0).min(mc);
@@ -265,6 +269,8 @@ pub(super) unsafe fn multiply(
 // and valid for the stated dimensions, as in multiply.
 #[target_feature(enable = "avx2,fma")]
 #[inline(never)]
+// Keep the kernel operands, dimensions, strides, and workspace explicit.
+#[allow(clippy::too_many_arguments)]
 unsafe fn add_rank_one(m: usize, n: usize, a: *const f32, b: *const f32, ldb: usize, c: *mut f32, ldc: usize, alpha: f32) {
 	use core::arch::x86_64::{_mm256_add_ps, _mm256_mul_ps, _mm256_setzero_ps};
 	let factor = _mm256_set1_ps(alpha);

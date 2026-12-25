@@ -147,6 +147,8 @@ impl<T: Scalar> View<T> {
 }
 
 /// `dst = alpha * A * diag(D) * B` through `gemm`, `dst` column-major or row-major.
+// Keep the reference inputs and layout switches explicit.
+#[allow(clippy::too_many_arguments)]
 unsafe fn product<T: Scalar>(
 	instr: InstrSet,
 	m: usize,
@@ -227,7 +229,7 @@ fn sweep<T: Scalar>(instr: InstrSet) -> Vec<String> {
 							.zip(&want)
 							.map(|(g, w)| g.dist(*w))
 							.fold(0.0, |e, d| if d.is_nan() || d > e { d } else { e });
-						if !(err <= T::TOL * scale) {
+						if !matches!(err.partial_cmp(&(T::TOL * scale)), Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)) {
 							failures.push(format!(
                                 "{:?} {:?} m={m} n={n} k={k} row_major_dst={row_major_dst} rev_a={rev_a} rev_b={rev_b} rev_d={rev_d}: err={err:e} (scale {scale:e}, first {} vs {})",
                                 instr, T::DTYPE, got[0].re(), want[0].re(),
