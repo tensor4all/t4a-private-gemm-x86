@@ -6,7 +6,7 @@
 - #54 gemm_with on a Fork: NUMA homing / mbind
 - #55 NUMA packing gated behind the rayon feature
 
-## [Unreleased]
+## 0.1.35 (2026-12-29)
 
 - #41: Run-time overrides for packing A/B (`PackPolicy::{Auto,Always,Never}`) and blocking (`kc`/`mc`/`nc`/`mf`/`nf`) via `GemmOverrides`, `set_overrides` / `overrides` or the once-read environment variables `PRIVATE_GEMM_X86_{PACK_A,PACK_B,KC,MC,NC,MF,NF}`. `last_used()` reports the values actually used (including when `Never` falls back to packing for non-unit-stride A). No override set is bit-for-bit the previous behaviour; `tests/runtime_overrides.rs` pins fixed-input default checksums recorded before the change.
 - #64: on a host with several NUMA nodes, the packing buffer of a fork is bound to the fork's nodes with `mbind(MPOL_BIND)` before its first touch, once per buffer. It is no longer touched, moved with `move_pages` and bound with `MPOL_MF_MOVE`: that cost the first product of a thread milliseconds even when no page had to move. Growth past the capacity or another set of nodes gets a new buffer. The binding keeps automatic NUMA balancing off the buffer (#13); a refused one is asked for again by the next product, on the same buffer. A later external migration is not undone.
