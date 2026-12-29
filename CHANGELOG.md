@@ -5,16 +5,16 @@
 - #53 stack/packing size queries are monotone in the shape; slab reuse test added
 - #54 gemm_with on a Fork: NUMA homing / mbind
 - #55 NUMA packing gated behind the rayon feature
+- #37: Added `gemm_team` / `gemm_team_scratch` with `DomainSlot` and `TeamScratch` (the same shape as `t4a-gemm`'s team entry). Domains arrive as a per-participant map, so members of one domain need not have adjacent indices. Each domain's job counter and pack flags now live in that domain's own storage next to its packed slabs. The entry makes no allocation for up to 64 domains, and `per_member` is always 0.
+- #12: With `gemm_team`, every byte of a domain's storage is first written by a member of that domain, never by the calling thread (for up to 256 domains), so a domain cut inside one NUMA node keeps its packed slabs, flags and counter on that node, whatever order the fork starts its members in.
+- #13 (item 1): At small depth (depth block <= 64), when a domain's job range has at least two column strips per member, members now claim a whole column strip per counter increment. This applies to every parallel entry. `PRIVATE_GEMM_X86_STRIP_CLAIM=0` turns it off for same-binary A/B runs.
+- Not measured: Multi-node stripe placement was not timed. The multi-node acceptance runs (#37, #12) and the small-depth width sweep (#13) are pending on a NUMA host.
 
 ## 0.1.35 (2026-12-29)
 
 - #41: Run-time overrides for packing A/B (`PackPolicy::{Auto,Always,Never}`) and blocking (`kc`/`mc`/`nc`/`mf`/`nf`) via `GemmOverrides`, `set_overrides` / `overrides` or the once-read environment variables `PRIVATE_GEMM_X86_{PACK_A,PACK_B,KC,MC,NC,MF,NF}`. `last_used()` reports the values actually used (including when `Never` falls back to packing for non-unit-stride A). With no overrides set, behaviour is bit-for-bit identical to the previous release; `tests/runtime_overrides.rs` pins fixed-input default checksums recorded before the change.
-- #64: on a host with several NUMA nodes, the packing buffer of a fork is bound to the fork's nodes with `mbind(MPOL_BIND)` before its first touch, once per buffer. It is no longer touched, moved with `move_pages` and bound with `MPOL_MF_MOVE`: that cost the first product of a thread milliseconds even when no page had to move. Growth past the capacity or another set of nodes gets a new buffer. The binding keeps automatic NUMA balancing off the buffer (#13); a refused one is asked for again by the next product, on the same buffer. A later external migration is not undone.
-
-- #37: Added `gemm_team` / `gemm_team_scratch` with `DomainSlot` and `TeamScratch` (the same shape as `t4a-gemm`'s team entry). Domains arrive as a per-participant map, so members of one domain need not have adjacent indices. Each domain's job counter and pack flags now live in that domain's own storage next to its packed slabs. The entry makes no allocation for up to 64 domains, and `per_member` is always 0.
-- #12: With `gemm_team`, every byte of a domain's storage is first written by a member of that domain, never by the calling thread (for up to 256 domains), so a domain cut inside one NUMA node keeps its packed slabs, flags and counter on that node, whatever order the fork starts its members in.
-- #13 (item 1): At small depth (depth block <= 64), when a domain's job range has at least two column strips per member, members now claim a whole column strip per counter increment. This applies to every parallel entry. `PRIVATE_GEMM_X86_STRIP_CLAIM=0` turns it off for same-binary A/B runs.
-- Not measured: none of the above has a performance measurement yet. The multi-node acceptance runs (#37, #12) and the small-depth width sweep (#13) are pending on a NUMA host.
+- #65 (fixes #64): on a host with several NUMA nodes, the packing buffer of a fork is bound to the fork's nodes with `mbind(MPOL_BIND)` before its first touch, once per buffer. It is no longer touched, moved with `move_pages` and bound with `MPOL_MF_MOVE`: that cost the first product of a thread milliseconds even when no page had to move. Growth past the capacity or another set of nodes gets a new buffer. The binding keeps automatic NUMA balancing off the buffer (#13); a refused one is asked for again by the next product, on the same buffer. A later external migration is not undone.
+- Not measured: none of the above has a performance measurement yet.
 
 ## [0.1.33] - 2026-12-16
 
