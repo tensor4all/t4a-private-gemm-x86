@@ -358,6 +358,10 @@ const NUMA_MASK_WORDS: usize = NUMA_MAX_NODES / 64;
 /// The stripe size used for first touch: one transparent huge page on Linux/x86-64.
 const NUMA_STRIPE_BYTES: usize = 2 * 1024 * 1024;
 const NUMA_PAGE_BYTES: usize = 4096;
+/// A product without a fork keeps a buffer that was placed on at most this many nodes. Measured on
+/// 4 nodes (2 x Xeon Platinum 9242): the next fork is faster in the kept buffer than in a new one
+/// over 1 and 2 nodes, but over 4 nodes it can take 1.65 times as long.
+const NUMA_KEEP_MAX_NODES: u32 = 2;
 
 /// Stripe `stripe` belongs to `nodes[stripe % nodes.len()]`. `nodes` is the sorted ascending list
 /// of the fork's distinct NUMA node ids, so the choice is deterministic and independent of the
@@ -365,6 +369,12 @@ const NUMA_PAGE_BYTES: usize = 4096;
 #[inline]
 fn numa_stripe_node(stripe: usize, nodes: &[u32]) -> u32 {
 	nodes[stripe % nodes.len()]
+}
+
+/// Whether a product without a fork keeps a buffer that was placed on the nodes of `mask`.
+#[inline]
+fn numa_keeps_placed(mask: &[u64; NUMA_MASK_WORDS]) -> bool {
+	mask.iter().map(|word| word.count_ones()).sum::<u32>() <= NUMA_KEEP_MAX_NODES
 }
 
 /// Linux `mbind(2)` treats `maxnode` as one past the highest node id plus one more: the kernel
@@ -460,7 +470,9 @@ fn linux_numa_current_node() -> Option<u32> {
 }
 
 /// Ready the calling thread's packing buffer for a product: placed on the NUMA nodes of a fork on a
-/// host with more than one node, else ordinary page-aligned storage.
+/// host with more than one node. Any other product takes the buffer as it is, unless it was placed
+/// on more than [`NUMA_KEEP_MAX_NODES`] nodes, and gets ordinary page-aligned storage where that
+/// is too small.
 fn place_packing_for_fork(storage: &mut AlignedMem, pages: usize, fork: Option<&dyn Fork>, n_threads: usize) {
 	let _ = (fork, n_threads);
 	#[cfg(all(target_os = "linux", feature = "rayon"))]
@@ -2862,9 +2874,21 @@ pub unsafe fn gemm_with_scratch(
 ///   a new buffer; a stripe whose participant left its node gets its pages from the participants
 ///   that pack it.
 /// * Off Linux, on a single-node host, and for width <= 1 no placement runs, and a fresh buffer
-///   keeps its page-sized allocation as before. A plain call using `MEM` discards any previous NUMA
-///   mapping rather than reusing a bound buffer. `PRIVATE_GEMM_X86_NUMA=0` at the first call
-///   disables placement for same-binary A/B measurements (see [`init`]).
+///   keeps its page-sized allocation as before. A plain call using `MEM` packs into a buffer placed
+///   on at most two nodes if it is large enough, and leaves its placement alone. If it is too small,
+///   or placed on more nodes, it is given back and the plain call gets an ordinary buffer of its own
+///   size; the next fork then places a new one of at least that size. `PRIVATE_GEMM_X86_NUMA=0` at
+///   the first call disables placement for same-binary A/B measurements (see [`init`]).
+/// * A thread has one buffer. Unless a plain call gives it back, the thread keeps it until it exits,
+///   also after a small plain product. The size is at most the largest packing need among its
+///   products through [`gemm`], [`gemm_with`] and [`gemm_with_scratch`], rounded up to whole pages,
+///   or to 2 MiB when placed. A placed buffer also reserves up to 2 MiB - 4 KiB of address space for
+///   its alignment, which is never touched.
+/// * Up to rounding, the packing need is at most one L3 for each of the two operands. That L3 is the
+///   estimate that also sets the blocking, not a guaranteed size of the hardware: on Linux it is
+///   the total over the host, computed from the caches of one CPU per package, with a default where
+///   they cannot be read and a lower limit. With the serial `mc` or `nc` override
+///   ([`GemmOverrides`]) the need has no such bound and can grow with the product.
 ///
 /// At small depth (a depth block of at most 64) with at least two output column strips per
 /// member, each claim takes a whole column strip rather than one row-adjacent tile (#13);
@@ -3654,8 +3678,11 @@ unsafe fn gemm_impl(
 #[repr(align(4096))]
 struct Page([u8; 4096]);
 
-/// The calling thread's packing buffer (`MEM`). It is grown by reallocating (the packing contents
-/// are rewritten by every product) and freed on thread exit. By default it has the historical
+/// The calling thread's packing buffer (`MEM`), one per thread. It is grown by reallocating (the
+/// packing contents are rewritten by every product) and is freed on thread exit. It shrinks only
+/// where a product without a fork gives back a buffer placed on more than [`NUMA_KEEP_MAX_NODES`]
+/// nodes. Otherwise a thread keeps it after a small product too, at the size that its most
+/// demanding product needed (see [`gemm_with`] for the bound). By default it has the historical
 /// page alignment and exact page size; when NUMA placement is active it is a 2 MiB aligned mapping,
 /// so the 2 MiB stripes line up with transparent huge pages.
 struct AlignedMem {
@@ -3681,9 +3708,11 @@ impl AlignedMem {
 		}
 	}
 
+	/// At least `pages` pages for a product without a placement of its own. A buffer that is large
+	/// enough stays as it is, unless it was placed on too many nodes to be kept.
 	fn ensure_pages(&mut self, pages: usize) {
 		#[cfg(target_os = "linux")]
-		if self.mapping.is_some() {
+		if self.mapping.is_some() && !numa_keeps_placed(&self.mask) {
 			*self = Self::new();
 		}
 		let need = pages * core::mem::size_of::<Page>();
@@ -6611,10 +6640,7 @@ mod tests_numa_placement {
 	/// Node bits are collected in ascending id order regardless of the order members report them.
 	#[test]
 	fn collected_nodes_are_sorted_and_distinct() {
-		let mut mask = [0u64; NUMA_MASK_WORDS];
-		for node in [5u32, 0, 63, 64, 70, 5] {
-			mask[node as usize / 64] |= 1u64 << (node as usize % 64);
-		}
+		let mask = mask_of(&[5, 0, 63, 64, 70, 5]);
 		let mut out = [0u32; 8];
 		let n = numa_collect_nodes(&mask, &mut out);
 		assert_eq!(&out[..n], &[0, 5, 63, 64, 70]);
@@ -6625,6 +6651,25 @@ mod tests_numa_placement {
 		let mask = [0u64; NUMA_MASK_WORDS];
 		let mut out = [0u32; 4];
 		assert_eq!(numa_collect_nodes(&mask, &mut out), 0);
+	}
+
+	fn mask_of(nodes: &[usize]) -> [u64; NUMA_MASK_WORDS] {
+		let mut mask = [0u64; NUMA_MASK_WORDS];
+		for node in nodes {
+			mask[node / 64] |= 1 << (node % 64);
+		}
+		mask
+	}
+
+	/// The number of nodes decides, not their ids.
+	#[test]
+	fn a_buffer_placed_on_at_most_two_nodes_is_kept() {
+		for nodes in [&[0][..], &[1023], &[0, 1], &[0, 2], &[63, 64]] {
+			assert!(numa_keeps_placed(&mask_of(nodes)), "{nodes:?}");
+		}
+		for nodes in [&[0, 1, 2][..], &[0, 1, 2, 3], &[5, 64, 1023]] {
+			assert!(!numa_keeps_placed(&mask_of(nodes)), "{nodes:?}");
+		}
 	}
 
 	/// Linux `mbind` needs `maxnode >= highest_node + 2`; empirically `maxnode = 1` for node 0
@@ -6660,6 +6705,13 @@ mod tests_numa_placement {
 			};
 			// SAFETY: every `c` is below the size of the set.
 			Self((0..libc::CPU_SETSIZE as usize).filter(|&c| unsafe { libc::CPU_ISSET(c, &all) }).collect())
+		}
+
+		/// The node of each participant.
+		fn nodes(&self) -> Vec<u32> {
+			let node_of: Vec<_> = self.0.iter().map(|_| core::sync::atomic::AtomicU32::new(0)).collect();
+			self.run(&|j| node_of[j].store(linux_numa_current_node().expect("getcpu is refused"), core::sync::atomic::Ordering::Relaxed));
+			node_of.into_iter().map(|n| n.into_inner()).collect()
 		}
 	}
 
@@ -6736,9 +6788,7 @@ mod tests_numa_placement {
 	fn placed_buffer_follows_the_nodes_of_the_fork() {
 		let pages = 8 * NUMA_STRIPE_BYTES / NUMA_PAGE_BYTES;
 		let all = Pinned::on_all_cpus();
-		let node_of: Vec<_> = all.0.iter().map(|_| core::sync::atomic::AtomicU32::new(0)).collect();
-		all.run(&|j| node_of[j].store(linux_numa_current_node().unwrap(), core::sync::atomic::Ordering::Relaxed));
-		let node_of: Vec<u32> = node_of.into_iter().map(|n| n.into_inner()).collect();
+		let node_of = all.nodes();
 		let last = *node_of.iter().max().unwrap();
 		let nodes = node_of.iter().collect::<std::collections::HashSet<_>>().len();
 		if nodes == 1 {
@@ -6884,17 +6934,45 @@ mod tests_numa_placement {
 		assert!(mem.capacity() >= 3);
 	}
 
+	/// A thread that alternates between products with and without a fork over one or two nodes maps
+	/// one buffer, and one more when a product without a fork outgrows it. Over more nodes every
+	/// fork maps one. A new mapping starts with zeros.
 	#[cfg(all(target_os = "linux", feature = "rayon"))]
 	#[test]
-	fn numa_packing_mapping_is_aligned_and_discarded_for_plain_calls() {
-		let mut mem = AlignedMem::new();
-		mem.map_numa_aligned(3);
-		assert_eq!(mem.ptr as usize % NUMA_STRIPE_BYTES, 0);
-		assert_eq!(mem.bytes, NUMA_STRIPE_BYTES);
-		place_packing_for_fork(&mut mem, 1, None, 1);
-		assert!(mem.mapping.is_none());
-		assert_eq!(mem.capacity(), 1);
-		mem.map_numa_aligned(1); // Exercise mapping cleanup through Drop as well.
+	fn products_without_a_fork_keep_a_buffer_placed_on_at_most_two_nodes() {
+		let (all, stripe) = (Pinned::on_all_cpus(), NUMA_STRIPE_BYTES / NUMA_PAGE_BYTES);
+		let node_of = all.nodes();
+		let nodes: Vec<u32> = node_of.iter().copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+		for n in 1..=nodes.len() {
+			let fork = Pinned((0..all.width()).filter(|&j| nodes[..n].contains(&node_of[j])).map(|j| all.0[j]).collect());
+			let (mut mem, mut mappings) = (AlignedMem::new(), 0);
+			for plain in [1, 0, stripe, 1, stripe + 1, 1, stripe + 1, 1] {
+				linux_numa_place(&mut mem, 3, &fork);
+				assert!(mem.mapping.is_some(), "the nodes of the CPUs are unknown: getcpu is refused");
+				assert_eq!(mem.ptr as usize % NUMA_STRIPE_BYTES, 0);
+				mappings += usize::from(first_byte(&mem) == 0);
+				touch(&mem);
+				place_packing_for_fork(&mut mem, plain, None, 1);
+				assert!(mem.capacity() >= plain);
+			}
+			let expected = if n <= 2 { (2, 2 * stripe) } else { (8, 1) };
+			assert_eq!((mappings, mem.capacity()), expected, "{n} nodes");
+		}
+	}
+
+	/// Whatever nodes the host has: a product without a fork gives back a buffer placed on three,
+	/// and gets an ordinary one of its own size.
+	#[cfg(all(target_os = "linux", feature = "rayon"))]
+	#[test]
+	fn a_buffer_placed_on_three_nodes_is_given_back() {
+		for plain in [0, 1, 5] {
+			let mut mem = AlignedMem::new();
+			mem.map_numa_aligned(3);
+			mem.mask = mask_of(&[0, 1, 2]);
+			place_packing_for_fork(&mut mem, plain, None, 1);
+			assert!(mem.mapping.is_none());
+			assert_eq!(mem.capacity(), plain);
+		}
 	}
 }
 

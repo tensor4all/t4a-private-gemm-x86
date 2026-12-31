@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- #68: a product without a fork no longer discards the packing buffer of its thread if a fork placed it on at most two NUMA nodes: it packs into it if it is large enough. A thread that alternates between products with and without a fork mapped, bound and touched a new buffer for every fork before. The thread then keeps the buffer after a small product too, with the capacity of its largest packing need, rounded up to 2 MiB when placed. Up to that rounding, the need is at most the estimated total L3 of the host for each operand, unless `mc` or `nc` is overridden. A placed buffer also reserves up to 2 MiB - 4 KiB of address space for its alignment. A buffer placed on more nodes is discarded as before: over 4 nodes a fork took up to 1.65 times as long in a kept buffer as in a new one.
+
 ## 0.1.35 (2026-12-29)
 
 - #41: Run-time overrides for packing A/B (`PackPolicy::{Auto,Always,Never}`) and blocking (`kc`/`mc`/`nc`/`mf`/`nf`) via `GemmOverrides`, `set_overrides` / `overrides` or the once-read environment variables `PRIVATE_GEMM_X86_{PACK_A,PACK_B,KC,MC,NC,MF,NF}`. `last_used()` reports the values actually used (including when `Never` falls back to packing for non-unit-stride A). `mc`/`nc` overrides are for serial runs only: a parallel product panics when either is set. With no overrides set, behaviour is bit-for-bit identical to the previous release; `tests/runtime_overrides.rs` pins fixed-input default checksums recorded before the change.
