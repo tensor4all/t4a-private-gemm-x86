@@ -1394,6 +1394,8 @@ const MAX_SELF_INIT_DOMAINS: usize = 256;
 #[cfg(feature = "rayon")]
 struct MilliPar<'a> {
 	ov: GemmOverrides,
+	#[cfg(feature = "bench-internals")]
+	force_strip_depth: bool,
 	mr: usize,
 	nr: usize,
 	hyper: usize,
@@ -1774,6 +1776,8 @@ unsafe impl Millikernel for MilliPar<'_> {
 		}
 
 		let depth = { milli }.0.micro.depth;
+		#[cfg(feature = "bench-internals")]
+		let depth = if self.force_strip_depth { depth.min(64) } else { depth };
 		// The claim granularity of each domain's counter: whole column strips at small depth
 		// (#13), single jobs otherwise. The counter holds a strip index or a job index.
 		let domain_claims_strips = |dom_idx: usize, dom_width: usize| -> (bool, usize, usize) {
@@ -4596,6 +4600,12 @@ unsafe fn kernel_with(
 
 					MilliPar {
 						ov,
+						#[cfg(feature = "bench-internals")]
+						force_strip_depth: match std::env::var("GEMM_71_STRIPS").as_deref() {
+							Ok("all") => true,
+							Ok("first") => info.flags & FLAGS_ACCUM == 0,
+							_ => false,
+						},
 						mr,
 						nr,
 						sizeof,
