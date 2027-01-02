@@ -18,6 +18,10 @@ fn minflt() -> i64 {
 /// both at a small depth block and above depth 64.
 #[test]
 fn strip_claim_only_for_wide() {
+	if !std::arch::is_x86_feature_detected!("avx2") || !std::arch::is_x86_feature_detected!("fma") {
+		eprintln!("avx2/fma unavailable; the 256-bit path cannot run here");
+		return;
+	}
 	let run = |m: usize, n: usize, k: usize, threads: usize| {
 		let a: Vec<f64> = (0..m * k).map(|i| (i % 97) as f64 / 97.0).collect();
 		let b: Vec<f64> = (0..n * k).map(|i| (i % 89) as f64 / 89.0).collect();
