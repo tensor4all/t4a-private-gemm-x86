@@ -64,6 +64,9 @@ the regression); the wide cell is 21 % faster with identical output bits.
 - `cargo check --no-default-features --features bench-internals` and
   `cargo check --features bench-internals`
 - CI gains a step for `tests/first_touch.rs` with `bench-internals`.
+- Local evo 8T untouched fault regression (`CHECK_FAULTS=1`, `REPS=1`):
+  `500 x 250000 x 65` faults 244277 / 244141 pages; `500 x 250000 x 2000` faults
+  244703 / 244141 pages, digest `500f28d988441524` (same as touched).
 
 Not checked here: the full keyaki sweep (including 32/60T and 60T wide rows), the
 getrusage fault regression on a 60-thread host, and hosted CI. No PR, merge or release.
