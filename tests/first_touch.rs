@@ -1,5 +1,6 @@
 #![cfg(all(target_os = "linux", feature = "rayon", feature = "bench-internals"))]
 
+use private_gemm_x86::bench_internals::{reset_strip_claim_uses, strip_claim_uses};
 use private_gemm_x86::{Accum, DType, DstKind, IType, InstrSet, gemm};
 use std::{ptr::null, time::Instant};
 
@@ -8,6 +9,59 @@ fn minflt() -> i64 {
 		let mut usage = std::mem::zeroed::<libc::rusage>();
 		assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
 		usage.ru_minflt as i64
+	}
+}
+
+
+/// The default wide-only strip rule (#13, #71): a square or tall output stays on the per-job
+/// queue even when its job range has enough strips, while a wide output enters the strip path
+/// both at a small depth block and above depth 64.
+#[test]
+fn strip_claim_only_for_wide() {
+	let run = |m: usize, n: usize, k: usize, threads: usize| {
+		let a: Vec<f64> = (0..m * k).map(|i| (i % 97) as f64 / 97.0).collect();
+		let b: Vec<f64> = (0..n * k).map(|i| (i % 89) as f64 / 89.0).collect();
+		let mut c = vec![0.0_f64; m * n];
+		let alpha = 1.0_f64;
+		reset_strip_claim_uses();
+		unsafe {
+			gemm(
+				DType::F64,
+				IType::U64,
+				InstrSet::Avx256,
+				m,
+				n,
+				k,
+				c.as_mut_ptr().cast(),
+				1,
+				m as isize,
+				null(),
+				null(),
+				DstKind::Full,
+				Accum::Replace,
+				a.as_ptr().cast(),
+				1,
+				m as isize,
+				false,
+				null(),
+				0,
+				b.as_ptr().cast(),
+				1,
+				k as isize,
+				false,
+				(&alpha as *const f64).cast(),
+				threads,
+			);
+		}
+		strip_claim_uses()
+	};
+	// Shapes chosen so that strips alone would admit them: 16 strips at 4 threads = 4/member.
+	let cases = [("square", 512, 512, false), ("tall", 1024, 512, false), ("wide", 128, 4096, true)];
+	for (name, m, n, expect_strips) in cases {
+		for k in [32, 65] {
+			let uses = run(m, n, k, 4);
+			assert_eq!(uses > 0, expect_strips, "{name} {m}x{n}x{k} at 4T: strip_claim_uses={uses}");
+		}
 	}
 }
 
