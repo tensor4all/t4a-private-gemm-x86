@@ -17,9 +17,9 @@ outputs:
 
 Square and tall outputs stay on the per-job queue above depth 64. The `bench-internals`
 `GEMM_71_STRIPS=all|first` test override still forces non-wide shapes onto the strip path
-(`all` every depth block, `first` only the `Accum::Replace` block) with the earlier
-`2 * dom_width` threshold, to reproduce the #71 measurements. The production default is not
-behind `bench-internals`.
+(`all` every depth block, `first` only the `Accum::Replace` block, later blocks staying on
+the per-job queue) with the earlier `2 * dom_width` threshold, to reproduce the #71
+measurements. The production default is not behind `bench-internals`.
 
 Shapes admitted and excluded (f64, AVX2 geometry, `mf=2`, `nf=8` for wide; `ceil(N/32)`
 strips):

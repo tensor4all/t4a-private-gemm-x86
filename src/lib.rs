@@ -1428,7 +1428,7 @@ const MAX_SELF_INIT_DOMAINS: usize = 256;
 struct MilliPar<'a> {
 	ov: GemmOverrides,
 	#[cfg(feature = "bench-internals")]
-	force_strips: bool,
+	strip_claim: StripClaim,
 	mr: usize,
 	nr: usize,
 	hyper: usize,
@@ -1565,6 +1565,16 @@ unsafe fn team_header<'a>(header: *mut u8, max_i: usize, max_j: usize) -> (&'a A
 	}
 }
 
+/// The strip claim mode: the production rule, or the `bench-internals` `GEMM_71_STRIPS` override
+/// (`ForceOn` on the forced blocks, `ForceOff` on the later blocks of `first`).
+#[cfg(feature = "rayon")]
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum StripClaim {
+	Default,
+	ForceOn,
+	ForceOff,
+}
+
 /// Whether a section claims whole column strips (`n_threads0` consecutive jobs, one strip of the
 /// output) per counter increment instead of one job (#13, #71). At `depth <= 64` the old
 /// small-depth rule (#13) applies to every orientation: a claim takes a whole strip when the
@@ -1574,8 +1584,9 @@ unsafe fn team_header<'a>(header: *mut u8, max_i: usize, max_j: usize) -> (&'a A
 /// imbalance stays small; non-wide (square and tall) outputs stay on the per-job queue.
 ///
 /// The `bench-internals` `GEMM_71_STRIPS` override forces the strip path on non-wide shapes too
-/// (`all` at every depth block, `first` only on the first `Accum::Replace` block) and uses the
-/// earlier two-strips-per-member threshold, for reproducing the #71 measurements.
+/// (`all` at every depth block, `first` only on the first `Accum::Replace` block, later blocks
+/// staying on the per-job queue) and uses the earlier two-strips-per-member threshold, for
+/// reproducing the #71 measurements.
 ///
 /// `PRIVATE_GEMM_X86_STRIP_CLAIM=0` in the environment (read once per process, see [`init`])
 /// turns the strip claim off, so the same binary can be measured both ways.
@@ -1588,13 +1599,13 @@ fn claims_strips(
 	job_end: usize,
 	dom_width: usize,
 	wide: bool,
-	force: bool,
+	mode: StripClaim,
 ) -> bool {
-	if n_threads0 <= 1 || job_start >= job_end || !strip_claim_enabled() {
+	if n_threads0 <= 1 || job_start >= job_end || !strip_claim_enabled() || mode == StripClaim::ForceOff {
 		return false;
 	}
 	let strips = (job_end - 1) / n_threads0 - job_start / n_threads0 + 1;
-	if force || depth <= 64 {
+	if mode == StripClaim::ForceOn || depth <= 64 {
 		strips >= 2 * dom_width
 	} else {
 		wide && strips >= 4 * dom_width
@@ -1828,17 +1839,18 @@ unsafe impl Millikernel for MilliPar<'_> {
 
 		let depth = { milli }.0.micro.depth;
 		#[cfg(feature = "bench-internals")]
-		let force_strips = self.force_strips;
+		let strip_claim = self.strip_claim;
 		#[cfg(not(feature = "bench-internals"))]
-		let force_strips = false;
-		// The claim granularity of each domain's counter: whole column strips for wide outputs at
-		// every depth (#13, #71), single jobs otherwise except the old small-depth rule for
-		// non-wide outputs. The counter holds a strip index or a job index.
+		let strip_claim = StripClaim::Default;
+		// The claim granularity of each domain's counter: whole column strips for every orientation
+		// at depth <= 64 with at least two strips per member, and for wide outputs above depth 64
+		// with at least four strips per member (#13, #71); single jobs otherwise. The counter
+		// holds a strip index or a job index.
 		let domain_claims_strips = |dom_idx: usize, dom_width: usize| -> (bool, usize, usize) {
 			let (start_p, end_p, _, _) = domain_info(domains, n_threads, dom_idx, { packed_lhs }.0, { packed_rhs }.0);
 			let (job_start, job_end) = job_bounds(start_p, end_p);
 			(
-				claims_strips(depth, n_threads0, job_start, job_end, dom_width, wide, force_strips),
+				claims_strips(depth, n_threads0, job_start, job_end, dom_width, wide, strip_claim),
 				job_start,
 				job_end,
 			)
@@ -4663,10 +4675,11 @@ unsafe fn kernel_with(
 					MilliPar {
 						ov,
 						#[cfg(feature = "bench-internals")]
-						force_strips: match strip_override() {
-							StripOverride::All => true,
-							StripOverride::First => info.flags & FLAGS_ACCUM == 0,
-							StripOverride::None => false,
+						strip_claim: match strip_override() {
+							StripOverride::All => StripClaim::ForceOn,
+							StripOverride::First if info.flags & FLAGS_ACCUM == 0 => StripClaim::ForceOn,
+							StripOverride::First => StripClaim::ForceOff,
+							StripOverride::None => StripClaim::Default,
 						},
 						mr,
 						nr,
@@ -7635,36 +7648,42 @@ mod tests_milli_par_tiling {
 	/// The strip claim (#13, #71) applies at depth <= 64 to every orientation when there is more
 	/// than one row job per strip and at least two strips per member of the domain's job range;
 	/// above depth 64 it applies only to wide shapes with at least four strips per member, and the
-	/// forced test override keeps the earlier two-strip threshold at every depth.
+	/// forced test override keeps the earlier two-strip threshold at every depth while `ForceOff`
+	/// turns the claim off on the later blocks of `first`.
 	#[test]
 	fn strip_claim_predicate_exact_values() {
+		use StripClaim::{Default, ForceOff, ForceOn};
 		// above depth 64, wide claims with four strips per member; a non-wide shape stays per-job
 		// unless forced
-		assert!(claims_strips(65, 4, 0, 4 * 16, 4, true, false));
-		assert!(!claims_strips(65, 4, 0, 4 * 16, 4, false, false));
-		assert!(claims_strips(65, 4, 0, 4 * 16, 4, false, true));
+		assert!(claims_strips(65, 4, 0, 4 * 16, 4, true, Default));
+		assert!(!claims_strips(65, 4, 0, 4 * 16, 4, false, Default));
+		assert!(claims_strips(65, 4, 0, 4 * 16, 4, false, ForceOn));
 		// at depth <= 64 every orientation keeps the old two-strip rule, including wide shapes
-		assert!(claims_strips(64, 4, 0, 4 * 8, 4, false, false));
-		assert!(claims_strips(64, 4, 0, 4 * 8, 4, true, false));
-		assert!(!claims_strips(64, 4, 0, 4 * 7, 4, true, false));
-		assert!(!claims_strips(65, 4, 0, 4 * 8, 4, false, false));
+		assert!(claims_strips(64, 4, 0, 4 * 8, 4, false, Default));
+		assert!(claims_strips(64, 4, 0, 4 * 8, 4, true, Default));
+		assert!(!claims_strips(64, 4, 0, 4 * 7, 4, true, Default));
+		assert!(!claims_strips(65, 4, 0, 4 * 8, 4, false, Default));
+		// `ForceOff` (the later blocks of `GEMM_71_STRIPS=first`) claims nothing, even for wide
+		// shapes that the default rule would claim at depth 65 or depth 64
+		assert!(!claims_strips(65, 4, 0, 4 * 16, 4, true, ForceOff));
+		assert!(!claims_strips(64, 4, 0, 4 * 8, 4, true, ForceOff));
 		// one row job per strip: nothing to group
-		assert!(!claims_strips(65, 1, 0, 100, 2, true, false));
+		assert!(!claims_strips(65, 1, 0, 100, 2, true, Default));
 		// exactly four strips per member for a wide shape above depth 64, and one short of it
-		assert!(claims_strips(65, 11, 0, 11 * 16, 4, true, false));
-		assert!(!claims_strips(65, 11, 0, 11 * 15, 4, true, false));
+		assert!(claims_strips(65, 11, 0, 11 * 16, 4, true, Default));
+		assert!(!claims_strips(65, 11, 0, 11 * 15, 4, true, Default));
 		// exactly two strips per member for a small-depth block, and one short of it
-		assert!(claims_strips(16, 11, 0, 11 * 8, 4, false, false));
-		assert!(!claims_strips(16, 11, 0, 11 * 7, 4, false, false));
+		assert!(claims_strips(16, 11, 0, 11 * 8, 4, false, Default));
+		assert!(!claims_strips(16, 11, 0, 11 * 7, 4, false, Default));
 		// forced test override keeps two strips per member, and one short of it
-		assert!(claims_strips(65, 11, 0, 11 * 8, 4, false, true));
-		assert!(!claims_strips(65, 11, 0, 11 * 7, 4, false, true));
+		assert!(claims_strips(65, 11, 0, 11 * 8, 4, false, ForceOn));
+		assert!(!claims_strips(65, 11, 0, 11 * 7, 4, false, ForceOn));
 		// a domain range that starts and ends inside strips counts every strip it touches:
 		// jobs 5..39 with 11 rows touch strips 0, 1, 2, 3
-		assert!(claims_strips(65, 11, 5, 39, 1, true, false));
-		assert!(!claims_strips(65, 11, 5, 39, 2, true, false));
+		assert!(claims_strips(65, 11, 5, 39, 1, true, Default));
+		assert!(!claims_strips(65, 11, 5, 39, 2, true, Default));
 		// an empty range never claims strips
-		assert!(!claims_strips(65, 11, 7, 7, 1, true, false));
+		assert!(!claims_strips(65, 11, 7, 7, 1, true, Default));
 	}
 
 	/// The dispatch crossover across the widths: at depth <= 64 every orientation claims whole
@@ -7676,31 +7695,34 @@ mod tests_milli_par_tiling {
 		for width in [2usize, 3, 4, 8, 16, 32, 48, 64, 96] {
 			let enough = rows * (4 * width);
 			let short = enough - rows;
-			assert!(claims_strips(65, rows, 0, enough, width, true, false), "width {width}: wide 4 strips/member");
+			assert!(claims_strips(65, rows, 0, enough, width, true, StripClaim::Default), "width {width}: wide 4 strips/member");
 			assert!(
-				!claims_strips(65, rows, 0, short, width, true, false),
+				!claims_strips(65, rows, 0, short, width, true, StripClaim::Default),
 				"width {width}: wide one strip short of 4/member"
 			);
 			let small_enough = rows * (2 * width);
 			let small_short = small_enough - rows;
 			for wide in [false, true] {
 				assert!(
-					claims_strips(64, rows, 0, small_enough, width, wide, false),
+					claims_strips(64, rows, 0, small_enough, width, wide, StripClaim::Default),
 					"width {width}: wide={wide} depth 64, 2 strips/member"
 				);
 				assert!(
-					!claims_strips(64, rows, 0, small_short, width, wide, false),
+					!claims_strips(64, rows, 0, small_short, width, wide, StripClaim::Default),
 					"width {width}: wide={wide} one strip short of 2/member at depth 64"
 				);
 			}
 			assert!(
-				!claims_strips(65, rows, 0, small_enough, width, false, false),
+				!claims_strips(65, rows, 0, small_enough, width, false, StripClaim::Default),
 				"width {width}: non-wide depth 65 stays per-job"
 			);
 			let forced_enough = rows * (2 * width);
-			assert!(claims_strips(65, rows, 0, forced_enough, width, false, true), "width {width}: forced 2 strips/member");
 			assert!(
-				!claims_strips(65, rows, 0, forced_enough - rows, width, false, true),
+				claims_strips(65, rows, 0, forced_enough, width, false, StripClaim::ForceOn),
+				"width {width}: forced 2 strips/member"
+			);
+			assert!(
+				!claims_strips(65, rows, 0, forced_enough - rows, width, false, StripClaim::ForceOn),
 				"width {width}: forced one strip short of 2/member"
 			);
 		}
