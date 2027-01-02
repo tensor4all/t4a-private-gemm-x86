@@ -13,11 +13,11 @@ fn minflt() -> i64 {
 }
 
 
-/// The default wide-only strip rule (#13, #71): a square or tall output stays on the per-job
-/// queue even when its job range has enough strips, while a wide output enters the strip path
-/// both at a small depth block and above depth 64.
+/// The default strip rule (#13, #71): a wide output enters the strip path at a small depth
+/// block and above depth 64; square and tall outputs keep the old small-depth strip path
+/// (depth <= 64) and stay on the per-job queue above depth 64.
 #[test]
-fn strip_claim_only_for_wide() {
+fn strip_claim_wide_all_depths_non_wide_small_depth() {
 	if !std::arch::is_x86_feature_detected!("avx2") || !std::arch::is_x86_feature_detected!("fma") {
 		eprintln!("avx2/fma unavailable; the 256-bit path cannot run here");
 		return;
@@ -60,11 +60,14 @@ fn strip_claim_only_for_wide() {
 		strip_claim_uses()
 	};
 	// Shapes chosen so that strips alone would admit them: 16 strips at 4 threads = 4/member.
-	let cases = [("square", 512, 512, false), ("tall", 1024, 512, false), ("wide", 128, 4096, true)];
-	for (name, m, n, expect_strips) in cases {
+	// Non-wide shapes keep the old depth <= 64 rule (2 strips/member); at depth 65 they stay
+	// per-job.
+	let cases = [("square", 512, 512, true, false), ("tall", 1024, 512, true, false), ("wide", 128, 4096, true, true)];
+	for (name, m, n, expect_small, expect_deep) in cases {
 		for k in [32, 65] {
 			let uses = run(m, n, k, 4);
-			assert_eq!(uses > 0, expect_strips, "{name} {m}x{n}x{k} at 4T: strip_claim_uses={uses}");
+			let expect = if k <= 64 { expect_small } else { expect_deep };
+			assert_eq!(uses > 0, expect, "{name} {m}x{n}x{k} at 4T: strip_claim_uses={uses}");
 		}
 	}
 }

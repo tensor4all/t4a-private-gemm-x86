@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # From the repository root, within the benchmark allocation.
-# default: wide-only strip rule (S >= 4 * domain width, N >= 2M)
+# default: wide rule (wide shapes S >= 4 * dom width at every depth; non-wide depth <= 64, S >= 2 * dom width)
 # off: per-job baseline (PRIVATE_GEMM_X86_STRIP_CLAIM=0)
 # all/first: forced test overrides (GEMM_71_STRIPS), including non-wide shapes
 set -eu
