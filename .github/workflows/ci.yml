@@ -85,6 +85,9 @@ jobs:
           cargo test --profile ci --test env_overrides -- --nocapture
       - name: Parallel tall threshold and non-tall bitwise agreement (#42)
         run: cargo test --profile ci --lib tests_milli_par_tiling -- --nocapture
+      - name: Strip claim dispatch and fresh-output fault regression (#13, #71)
+        # one test at a time: the getrusage regression counts faults process-wide (RUSAGE_SELF)
+        run: cargo test --profile ci --features bench-internals --test first_touch -- --nocapture --test-threads=1
       - name: The mixed-instruction GEMM test runs its AVX256 arm
         # This test SIGILLed on AVX2-only hosts before the feature gate; running it on
         # every push is the regression guard for #16. Release keeps the scalar reference
