@@ -5,17 +5,17 @@ Branch: `prototype/71-first-touch`.
 
 ## Rule
 
-The parallel counter uses the wide rule only for wide outputs:
+At `depth <= 64` the parallel counter keeps the old small-depth rule (#13) for every
+orientation: a claim takes a whole column strip when the domain's job range touches at
+least `2 * dom_width` column strips. Above depth 64 the wide rule applies only to wide
+outputs:
 
 - `wide`: `ncols >= 2 * nrows` (the existing `wide` class of `milli_par_tiling`; the
   output orientation has already been normalised in `gemm_impl`);
 - the domain's job range touches at least `4 * dom_width` column strips;
-- at every depth block (the old `depth <= 64` gate is gone for wide shapes), unless
-  `PRIVATE_GEMM_X86_STRIP_CLAIM=0` disables the claim.
+- unless `PRIVATE_GEMM_X86_STRIP_CLAIM=0` disables the claim.
 
-Square and tall outputs keep the old small-depth rule: at `depth <= 64` they still claim
-whole strips when the domain's job range touches at least `2 * dom_width` column strips;
-above depth 64 they stay on the per-job queue. The `bench-internals`
+Square and tall outputs stay on the per-job queue above depth 64. The `bench-internals`
 `GEMM_71_STRIPS=all|first` test override still forces non-wide shapes onto the strip path
 (`all` every depth block, `first` only the `Accum::Replace` block) with the earlier
 `2 * dom_width` threshold, to reproduce the #71 measurements. The production default is not
@@ -29,8 +29,8 @@ strips):
   16T/32T/60T, where it needs 64/128/240);
 - excluded at depth > 64: square `2000 x 2000` (not wide; 63 strips), tall `62500 x 2000`
   (not wide; 63 strips), and any wide output whose domain job range has fewer than four
-  strips per member. (At depth <= 64, non-wide shapes keep the old two-strip rule; the
-  keyaki controls all have depth 2000.)
+  strips per member. (At depth <= 64, every shape keeps the old two-strip rule; the keyaki
+  controls all have depth 2000.)
 
 ## Measurements carried from the keyaki rows (tenferro-benchmark#747/#748, README §4.3; final wide-only rows in #757)
 
@@ -61,14 +61,17 @@ faster with identical output bits.
 ## Verification
 
 - `cargo test --release --features bench-internals --lib strip_claim -- --nocapture`
-- `cargo test --release --features bench-internals --test first_touch -- --nocapture`
-  (`strip_claim_wide_all_depths_non_wide_small_depth`: square/tall take the old small-depth
-  strip path at depth 32 and no strip claims at depth 65, wide does at both; the ignored
-  1 GiB fault-regression test is unchanged)
+- `cargo test --profile ci --features bench-internals --test first_touch -- --nocapture --test-threads=1`
+  (`strip_claim_wide_all_depths_non_wide_small_depth`: square/tall and wide shapes with
+  fewer than four strips per member take the old small-depth strip path at depth 32 and no
+  strip claims at depth 65, while wide shapes with four strips per member do at both;
+  `wide_fresh_output_minor_faults`: non-ignored `getrusage` regression on a fresh 64 MiB
+  wide `C`, asserting at most 1.25 minor faults per output page; the ignored 1 GiB harness
+  `first_touch` asserts the same limit by default when `!touched` unless `CHECK_FAULTS=0`)
 - `cargo test --release --features bench-internals --test team_gemm small_depth_strip_claim_covers_every_tile_once -- --nocapture`
 - `cargo check --no-default-features --features bench-internals` and
   `cargo check --features bench-internals`
-- CI gains a step for `tests/first_touch.rs` with `bench-internals`.
+- CI runs `tests/first_touch.rs` with `bench-internals` and `--test-threads=1`.
 - Local evo 8T untouched fault regression (`CHECK_FAULTS=1`, `REPS=1`):
   `500 x 250000 x 65` faults 244277 / 244141 pages; `500 x 250000 x 2000` faults
   244703 / 244141 pages, digest `500f28d988441524` (same as touched).

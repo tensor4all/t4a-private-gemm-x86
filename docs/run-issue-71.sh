@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # From the repository root, within the benchmark allocation.
-# default: wide rule (wide shapes S >= 4 * dom width at every depth; non-wide depth <= 64, S >= 2 * dom width)
+# default: wide rule above depth 64 (wide shapes S >= 4 * dom width); at depth <= 64 every shape needs S >= 2 * dom width
 # off: per-job baseline (PRIVATE_GEMM_X86_STRIP_CLAIM=0)
 # all/first: forced test overrides (GEMM_71_STRIPS), including non-wide shapes
 set -eu
@@ -8,8 +8,8 @@ unset GEMM_71_STRIPS PRIVATE_GEMM_X86_STRIP_CLAIM POPULATE TOUCHED CHECK_FAULTS
 run=(cargo test --release --features bench-internals --test first_touch -- --ignored --nocapture)
 for k in 65 2000; do
     for t in 16 32 60; do
-        K=$k THREADS=$t REPS=3 "${run[@]}"
-        K=$k THREADS=$t REPS=3 PRIVATE_GEMM_X86_STRIP_CLAIM=0 CHECK_FAULTS=1 "${run[@]}"
+        K=$k THREADS=$t REPS=3 CHECK_FAULTS=1 "${run[@]}"
+        K=$k THREADS=$t REPS=3 PRIVATE_GEMM_X86_STRIP_CLAIM=0 CHECK_FAULTS=0 "${run[@]}"
         for mode in all first; do
             K=$k THREADS=$t REPS=3 GEMM_71_STRIPS=$mode CHECK_FAULTS=1 "${run[@]}"
         done

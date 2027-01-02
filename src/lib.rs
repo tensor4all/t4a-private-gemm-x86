@@ -364,6 +364,25 @@ fn strip_claim_enabled() -> bool {
 }
 
 #[cfg(feature = "bench-internals")]
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum StripOverride {
+	None,
+	All,
+	First,
+}
+
+/// The `bench-internals` `GEMM_71_STRIPS` mode, read once per process.
+#[cfg(feature = "bench-internals")]
+fn strip_override() -> StripOverride {
+	static MODE: std::sync::OnceLock<StripOverride> = std::sync::OnceLock::new();
+	*MODE.get_or_init(|| match std::env::var("GEMM_71_STRIPS").as_deref() {
+		Ok("all") => StripOverride::All,
+		Ok("first") => StripOverride::First,
+		_ => StripOverride::None,
+	})
+}
+
+#[cfg(feature = "bench-internals")]
 static STRIP_CLAIM_USES: AtomicUsize = AtomicUsize::new(0);
 
 /// The largest NUMA node id the placement bitsets represent.
@@ -1547,12 +1566,12 @@ unsafe fn team_header<'a>(header: *mut u8, max_i: usize, max_j: usize) -> (&'a A
 }
 
 /// Whether a section claims whole column strips (`n_threads0` consecutive jobs, one strip of the
-/// output) per counter increment instead of one job (#13, #71). For wide outputs (`wide`:
-/// `ncols >= 2 * nrows`, the tiling class of `milli_par_tiling`) the claim applies at every depth
-/// when the domain's job range spans at least four strips per member, so that no member is left
-/// idle and tail imbalance stays small. Non-wide (square and tall) outputs keep the old small-depth
-/// rule (#13): at `depth <= 64` with at least two strips per member; at deeper blocks they stay on
-/// the per-job queue.
+/// output) per counter increment instead of one job (#13, #71). At `depth <= 64` the old
+/// small-depth rule (#13) applies to every orientation: a claim takes a whole strip when the
+/// domain's job range spans at least two strips per member. Above depth 64 the claim applies only
+/// to wide outputs (`wide`: `ncols >= 2 * nrows`, the tiling class of `milli_par_tiling`) whose
+/// job range spans at least four strips per member, so that no member is left idle and tail
+/// imbalance stays small; non-wide (square and tall) outputs stay on the per-job queue.
 ///
 /// The `bench-internals` `GEMM_71_STRIPS` override forces the strip path on non-wide shapes too
 /// (`all` at every depth block, `first` only on the first `Accum::Replace` block) and uses the
@@ -1575,12 +1594,10 @@ fn claims_strips(
 		return false;
 	}
 	let strips = (job_end - 1) / n_threads0 - job_start / n_threads0 + 1;
-	if force {
+	if force || depth <= 64 {
 		strips >= 2 * dom_width
-	} else if wide {
-		strips >= 4 * dom_width
 	} else {
-		depth <= 64 && strips >= 2 * dom_width
+		wide && strips >= 4 * dom_width
 	}
 }
 
@@ -2662,10 +2679,10 @@ pub fn gemm_team_scratch_bound(dtype: DType, instr: InstrSet, nrows: usize, ncol
 ///   participants in and however they are spread over the participant indices (#12).
 /// - **Work split.** The output jobs are split over the domains in proportion to their width, in
 ///   order of domain index; inside a domain, members claim jobs from the domain's own counter and
-///   pack the domain's slabs cooperatively, as in [`gemm_with_scratch`]. For wide outputs
-///   (`ncols >= 2 * nrows`) with at least four output column strips per member, a claim takes a
-///   whole strip instead of one tile at every depth (#13, #71); non-wide outputs keep the old
-///   small-depth rule (a whole strip at depth <= 64 with at least two strips per member).
+///   pack the domain's slabs cooperatively, as in [`gemm_with_scratch`]. At depth <= 64 a claim
+///   takes a whole strip instead of one tile when the domain's job range has at least two output
+///   column strips per member (#13); above depth 64 this applies only to wide outputs
+///   (`ncols >= 2 * nrows`) with at least four strips per member (#71).
 /// - **Allocation.** With `per_domain.len() <= 64`, a call performs no heap allocation and no
 ///   thread-local packing memory is touched, from the very first call.
 /// - **Results.** The blocking, packing layout, and per-tile arithmetic are those of
@@ -2938,11 +2955,10 @@ pub unsafe fn gemm_with_scratch(
 ///   they cannot be read and a lower limit. With the serial `mc` or `nc` override
 ///   ([`GemmOverrides`]) the need has no such bound and can grow with the product.
 ///
-/// For wide outputs (`ncols >= 2 * nrows`) with at least four output column strips per member,
-/// each claim takes a whole column strip rather than one row-adjacent tile at every depth
-/// (#13, #71); non-wide outputs keep the old small-depth rule (a whole strip at depth <= 64 with
-/// at least two strips per member). `PRIVATE_GEMM_X86_STRIP_CLAIM=0` disables the strip claim for
-/// measurements.
+/// At depth <= 64 each claim takes a whole column strip rather than one row-adjacent tile when the
+/// domain's job range has at least two output column strips per member (#13); above depth 64 this
+/// applies only to wide outputs (`ncols >= 2 * nrows`) with at least four strips per member
+/// (#71). `PRIVATE_GEMM_X86_STRIP_CLAIM=0` disables the strip claim for measurements.
 ///
 /// # Safety
 ///
@@ -4647,10 +4663,10 @@ unsafe fn kernel_with(
 					MilliPar {
 						ov,
 						#[cfg(feature = "bench-internals")]
-						force_strips: match std::env::var("GEMM_71_STRIPS").as_deref() {
-							Ok("all") => true,
-							Ok("first") => info.flags & FLAGS_ACCUM == 0,
-							_ => false,
+						force_strips: match strip_override() {
+							StripOverride::All => true,
+							StripOverride::First => info.flags & FLAGS_ACCUM == 0,
+							StripOverride::None => false,
 						},
 						mr,
 						nr,
@@ -7616,25 +7632,28 @@ mod packing_storage_tests {
 mod tests_milli_par_tiling {
 	use super::*;
 
-	/// The strip claim (#13, #71) applies to wide outputs at every depth with more than one row
-	/// job per strip and at least four strips per member of the domain's job range; non-wide
-	/// shapes keep the old small-depth rule (depth <= 64, two strips per member), and the forced
-	/// test override keeps the earlier two-strip threshold at every depth.
+	/// The strip claim (#13, #71) applies at depth <= 64 to every orientation when there is more
+	/// than one row job per strip and at least two strips per member of the domain's job range;
+	/// above depth 64 it applies only to wide shapes with at least four strips per member, and the
+	/// forced test override keeps the earlier two-strip threshold at every depth.
 	#[test]
 	fn strip_claim_predicate_exact_values() {
-		// wide claims at every depth; a non-wide shape at depth 65 stays per-job unless forced
+		// above depth 64, wide claims with four strips per member; a non-wide shape stays per-job
+		// unless forced
 		assert!(claims_strips(65, 4, 0, 4 * 16, 4, true, false));
 		assert!(!claims_strips(65, 4, 0, 4 * 16, 4, false, false));
 		assert!(claims_strips(65, 4, 0, 4 * 16, 4, false, true));
-		// non-wide keeps the old depth <= 64 rule with two strips per member
+		// at depth <= 64 every orientation keeps the old two-strip rule, including wide shapes
 		assert!(claims_strips(64, 4, 0, 4 * 8, 4, false, false));
+		assert!(claims_strips(64, 4, 0, 4 * 8, 4, true, false));
+		assert!(!claims_strips(64, 4, 0, 4 * 7, 4, true, false));
 		assert!(!claims_strips(65, 4, 0, 4 * 8, 4, false, false));
 		// one row job per strip: nothing to group
 		assert!(!claims_strips(65, 1, 0, 100, 2, true, false));
-		// exactly four strips per member for a wide shape, and one short of it
+		// exactly four strips per member for a wide shape above depth 64, and one short of it
 		assert!(claims_strips(65, 11, 0, 11 * 16, 4, true, false));
 		assert!(!claims_strips(65, 11, 0, 11 * 15, 4, true, false));
-		// exactly two strips per member for a non-wide small-depth block, and one short of it
+		// exactly two strips per member for a small-depth block, and one short of it
 		assert!(claims_strips(16, 11, 0, 11 * 8, 4, false, false));
 		assert!(!claims_strips(16, 11, 0, 11 * 7, 4, false, false));
 		// forced test override keeps two strips per member, and one short of it
@@ -7648,9 +7667,9 @@ mod tests_milli_par_tiling {
 		assert!(!claims_strips(65, 11, 7, 7, 1, true, false));
 	}
 
-	/// The dispatch crossover across the widths: a wide shape claims whole column strips at
-	/// every depth while there are at least four strips per member; non-wide shapes claim at
-	/// depth <= 64 with two strips per member and stay per-job at depth 65.
+	/// The dispatch crossover across the widths: at depth <= 64 every orientation claims whole
+	/// column strips with two strips per member; above depth 64 only wide shapes claim, with four
+	/// strips per member.
 	#[test]
 	fn strip_claim_crossover_across_widths() {
 		let rows = 4usize;
@@ -7664,14 +7683,16 @@ mod tests_milli_par_tiling {
 			);
 			let small_enough = rows * (2 * width);
 			let small_short = small_enough - rows;
-			assert!(
-				claims_strips(64, rows, 0, small_enough, width, false, false),
-				"width {width}: non-wide depth 64, 2 strips/member"
-			);
-			assert!(
-				!claims_strips(64, rows, 0, small_short, width, false, false),
-				"width {width}: non-wide one strip short of 2/member"
-			);
+			for wide in [false, true] {
+				assert!(
+					claims_strips(64, rows, 0, small_enough, width, wide, false),
+					"width {width}: wide={wide} depth 64, 2 strips/member"
+				);
+				assert!(
+					!claims_strips(64, rows, 0, small_short, width, wide, false),
+					"width {width}: wide={wide} one strip short of 2/member at depth 64"
+				);
+			}
 			assert!(
 				!claims_strips(65, rows, 0, small_enough, width, false, false),
 				"width {width}: non-wide depth 65 stays per-job"
